@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: dealerhub-pk-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm run migrate && npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_PROJECT_ID
+        value: dealerhub-pk
+      - key: ALLOW_CAPACITOR_ORIGIN
+        value: "true"
+      - key: CORS_ORIGINS
+        value: https://dealerhub-pk.firebaseapp.com,https://dealerhub-pk.web.app
+      - key: DATABASE_URL
+        sync: false
