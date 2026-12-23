@@ -825,7 +825,8 @@ app.use((_req, res) => {
   res.status(404).json({ error: "not_found", message: "Unknown endpoint. API base is /api/v1." });
 });
 app.use(errorMiddleware);
-app.listen(config.port, () => {
+var index_default = app;
+if (!process.env.VERCEL) app.listen(config.port, () => {
   const caps = [
     `db=${config.databaseUrl ? "configured" : "NOT configured"}`,
     "firebase=" + (config.firebaseServiceAccount ? "service-account" : "project-id-only (verify-only)")
@@ -835,3 +836,6 @@ app.listen(config.port, () => {
     console.log("[api] NOTE: DATABASE_URL is not set \u2014 endpoints that need the database will answer 503 (never fake data).");
   }
 });
+export {
+  index_default as default
+};
