@@ -1,9 +1,9 @@
-// src/index.ts
+// backend/src/index.ts
 import express from "express";
 import helmet from "helmet";
 import cors from "cors";
 
-// src/config.ts
+// backend/src/config.ts
 import "dotenv/config";
 function env(name, fallback = "") {
   const v = process.env[name];
@@ -35,26 +35,34 @@ var config = {
   databaseUrl: env("DATABASE_URL").trim(),
   firebaseServiceAccount,
   firebaseProjectId: env("FIREBASE_PROJECT_ID", "dealerhub-pk").trim(),
+  // Stage 2: admin role is granted by the SERVER when the cryptographically
+  // verified Firebase email matches one of these addresses. Never a client
+  // claim, never stored in a client-readable token. (Owner: umiiitstudio@gmail.com)
+  adminEmails: new Set(
+    env("ADMIN_EMAILS").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+  ),
   corsOrigins: env("CORS_ORIGINS").split(",").map((s) => s.trim()).filter(Boolean),
   allowCapacitorOrigin: boolEnv("ALLOW_CAPACITOR_ORIGIN", true),
   rateLimit: {
     windowMin: intEnv("RATE_LIMIT_WINDOW_MIN", 15),
     max: intEnv("RATE_LIMIT_MAX", 300),
-    authMax: intEnv("RATE_LIMIT_AUTH_MAX", 20)
+    authMax: intEnv("RATE_LIMIT_AUTH_MAX", 20),
+    uploadMax: intEnv("RATE_LIMIT_UPLOAD_MAX", 6)
   }
 };
 var capabilities = {
   database: config.databaseUrl.length > 0,
+  adminEmailsConfigured: config.adminEmails.size > 0,
   firebaseAdmin: firebaseServiceAccount !== null || // Project-id-only mode can still verify ID tokens against public certs.
   config.firebaseProjectId.length > 0,
   firebaseAdminFull: firebaseServiceAccount !== null
 };
 
-// src/firebase.ts
+// backend/src/firebase.ts
 import admin from "firebase-admin";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
-// src/errors.ts
+// backend/src/errors.ts
 var ApiError = class extends Error {
   status;
   code;
@@ -81,7 +89,7 @@ function errorMiddleware(err, _req, res, _next) {
   });
 }
 
-// src/firebase.ts
+// backend/src/firebase.ts
 var initialized = false;
 var initError = null;
 var fullMode = false;
@@ -154,7 +162,7 @@ async function verifyIdToken(token) {
   }
 }
 
-// src/middleware/rateLimit.ts
+// backend/src/middleware/rateLimit.ts
 import rateLimit from "express-rate-limit";
 var windowMs = config.rateLimit.windowMin * 6e4;
 var apiLimiter = rateLimit({
@@ -187,11 +195,22 @@ var writeLimiter = rateLimit({
     message: "Too many actions in a short time. Please wait a bit."
   }
 });
+var uploadLimiter = rateLimit({
+  windowMs: 60 * 6e4,
+  // 1 hour
+  limit: config.rateLimit.uploadMax,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: {
+    error: "rate_limited",
+    message: "Bohat zyada upload attempts \u2014 ek ghante baad dobara try karein."
+  }
+});
 
-// src/routes/health.ts
+// backend/src/routes/health.ts
 import { Router } from "express";
 
-// src/db.ts
+// backend/src/db.ts
 import { Pool } from "pg";
 var pool = null;
 function sslOptions(url) {
@@ -240,8 +259,8 @@ async function withTransaction(fn) {
   }
 }
 
-// src/routes/health.ts
-var VERSION = "0.1.0";
+// backend/src/routes/health.ts
+var VERSION = "0.2.0";
 async function report() {
   let database = "not_configured";
   let detail;
@@ -260,6 +279,7 @@ async function report() {
     uptimeSec: Math.floor(process.uptime()),
     capabilities: {
       database: capabilities.database,
+      adminEmailsConfigured: capabilities.adminEmailsConfigured,
       firebaseAdmin: capabilities.firebaseAdmin,
       firebaseAdminFull: capabilities.firebaseAdminFull
     },
@@ -271,11 +291,11 @@ healthRouter.get("/healthz", async (_req, res) => {
   res.status(200).json(await report());
 });
 
-// src/routes/v1/auth.ts
+// backend/src/routes/v1/auth.ts
 import { Router as Router2 } from "express";
 import { z } from "zod";
 
-// src/middleware/auth.ts
+// backend/src/middleware/auth.ts
 async function requireAuth(req, _res, next) {
   try {
     const header = req.headers.authorization ?? "";
@@ -305,14 +325,30 @@ async function requireAuth(req, _res, next) {
         "This account is suspended. Contact support (support@dealerhub.pk) to appeal."
       );
     }
+    if (envAdmin(user.email ?? profile.email, user.emailVerified)) {
+      profile = { ...profile, role: "admin" };
+    }
     req.user = { ...user, profile };
     next();
   } catch (e) {
     next(e);
   }
 }
+function envAdmin(email, emailVerified) {
+  if (!email || !emailVerified) return false;
+  return config.adminEmails.has(email.trim().toLowerCase());
+}
+function requireRole(...allowed) {
+  return (req, _res, next) => {
+    if (!req.user) return next(new ApiError(401, "missing_token", "Authentication required."));
+    if (!allowed.includes(req.user.profile.role)) {
+      throw new ApiError(403, "forbidden", "You do not have permission to do this.");
+    }
+    next();
+  };
+}
 
-// src/middleware/validate.ts
+// backend/src/middleware/validate.ts
 function validateBody(schema) {
   return (req, _res, next) => {
     const parsed = schema.safeParse(req.body);
@@ -334,7 +370,7 @@ function validateQuery(schema) {
   };
 }
 
-// src/routes/v1/auth.ts
+// backend/src/routes/v1/auth.ts
 var registrationSchema = z.object({
   displayName: z.string().trim().min(2).max(80).optional(),
   phone: z.string().trim().regex(/^0?3\d{2}[- ]?\d{7}$/, "Pakistani mobile number expected (03xx-xxxxxxx)").optional(),
@@ -428,10 +464,11 @@ authRouter.post(
         email: profile.email,
         phone: profile.phone,
         accountType: profile.account_type,
-        role: profile.role,
-        // server-controlled
+        role: user.profile.role,
+        // effective, server-controlled (ADMIN_EMAILS grants apply here)
         status: profile.status,
         // server-controlled
+        suspendedReason: profile.suspended_reason ?? null,
         lang: profile.lang,
         avatarUrl: profile.avatar_url,
         province: profile.province,
@@ -444,7 +481,7 @@ authRouter.post(
   })
 );
 
-// src/routes/v1/profiles.ts
+// backend/src/routes/v1/profiles.ts
 import { Router as Router3 } from "express";
 import { z as z2 } from "zod";
 var updateSchema = z2.object({
@@ -467,8 +504,10 @@ profilesRouter.get(
       email: p.email,
       phone: p.phone,
       accountType: p.account_type,
-      role: p.role,
+      role: req.user.profile.role,
+      // effective (ADMIN_EMAILS grants apply)
       status: p.status,
+      suspendedReason: p.suspended_reason ?? null,
       lang: p.lang,
       avatarUrl: p.avatar_url,
       province: p.province,
@@ -535,7 +574,7 @@ profilesRouter.get(
   })
 );
 
-// src/routes/v1/posts.ts
+// backend/src/routes/v1/posts.ts
 import { Router as Router4 } from "express";
 import { z as z3 } from "zod";
 var listQuerySchema = z3.object({
@@ -733,8 +772,586 @@ postsRouter.post(
   })
 );
 
-// src/routes/v1/stubs.ts
+// backend/src/routes/v1/businesses.ts
 import { Router as Router5 } from "express";
+import { z as z4 } from "zod";
+var listQuerySchema2 = z4.object({
+  q: z4.string().trim().max(80).optional(),
+  district: z4.string().trim().max(40).optional(),
+  company: z4.string().trim().max(120).optional(),
+  cat: z4.enum(["dealer", "manager", "cng", "lubricant", "supplier"]).optional(),
+  level: z4.enum(["verified", "l1", "l2"]).optional(),
+  page: z4.coerce.number().int().min(1).default(1),
+  limit: z4.coerce.number().int().min(1).max(50).default(20)
+}).strict();
+var businessesRouter = Router5();
+businessesRouter.use(requireAuth);
+async function requesterLevel(profileId) {
+  const r = await query(
+    `SELECT MAX(verification_level) AS lvl FROM businesses WHERE owner_id = $1`,
+    [profileId]
+  );
+  return Number(r[0]?.lvl ?? 0);
+}
+function mapStation(row, contactUnlocked) {
+  const phone = row.contact_phone ? String(row.contact_phone) : null;
+  const whatsapp = row.whatsapp ? String(row.whatsapp) : null;
+  return {
+    id: row.id,
+    name: row.name,
+    company: row.company,
+    category: row.category,
+    province: row.province,
+    district: row.district,
+    services: row.services ?? [],
+    verificationLevel: Number(row.verification_level ?? 0),
+    verifiedAt: row.verified_at,
+    owner: {
+      id: row.owner_id,
+      displayName: row.display_name,
+      accountType: row.account_type
+    },
+    // contact visible only to verified members (PRD directory rule)
+    contactUnlocked,
+    contactPhone: contactUnlocked ? phone : null,
+    whatsapp: contactUnlocked ? whatsapp : null,
+    mapPin: row.map_pin ? String(row.map_pin) : null
+  };
+}
+var STATION_SELECT = `
+  SELECT b.id, b.name, b.company, b.category, b.province, b.district, b.services,
+         b.verification_level, b.verified_at, b.contact_phone, b.whatsapp, b.map_pin,
+         p.id AS owner_id, p.display_name, p.account_type
+  FROM businesses b
+  JOIN profiles p ON p.id = b.owner_id`;
+businessesRouter.get(
+  "/",
+  validateQuery(listQuerySchema2),
+  asyncHandler(async (req, res) => {
+    const q = req.query.q?.trim() ?? "";
+    const { district, company, cat, level } = req.query;
+    const page = Number(req.query.page);
+    const limit = Number(req.query.limit);
+    const params = [];
+    let where = `b.status = 'active' AND p.status = 'active'`;
+    if (q) {
+      params.push(`%${q}%`);
+      const n = params.length;
+      where += ` AND (b.name ILIKE $${n} OR b.company ILIKE $${n} OR b.district ILIKE $${n})`;
+    }
+    if (district) {
+      params.push(district);
+      where += ` AND b.district = $${params.length}`;
+    }
+    if (company) {
+      params.push(`%${company}%`);
+      where += ` AND b.company ILIKE $${params.length}`;
+    }
+    if (cat) {
+      params.push(cat);
+      where += ` AND b.category = $${params.length}`;
+    }
+    if (level === "verified") {
+      where += ` AND b.verification_level > 0`;
+    } else if (level === "l1") {
+      where += ` AND b.verification_level = 1`;
+    } else if (level === "l2") {
+      where += ` AND b.verification_level = 2`;
+    }
+    const contactUnlocked = await requesterLevel(req.user.profile.id) > 0;
+    const rows = await query(
+      `${STATION_SELECT} WHERE ${where}
+       ORDER BY b.verification_level DESC, b.name ASC
+       LIMIT ${limit} OFFSET ${limit * (page - 1)}`,
+      params
+    );
+    res.json({
+      stations: rows.map((r) => mapStation(r, contactUnlocked)),
+      page,
+      limit
+    });
+  })
+);
+businessesRouter.get(
+  "/:id",
+  asyncHandler(async (req, res) => {
+    const id = z4.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid station id.");
+    const contactUnlocked = await requesterLevel(req.user.profile.id) > 0;
+    const row = (await query(`${STATION_SELECT} WHERE b.id = $1 AND b.status = 'active' LIMIT 1`, [id.data]))[0];
+    if (!row) throw new ApiError(404, "not_found", "Station not found.");
+    res.json({ station: mapStation(row, contactUnlocked) });
+  })
+);
+
+// backend/src/routes/v1/verifications.ts
+import { Router as Router6 } from "express";
+import { z as z5 } from "zod";
+import { createHash } from "node:crypto";
+var CNIC_RE = /^\d{5}-?\d{7}-?\d$/;
+var CNIC_SALT = "DH-PK-CNIC-SALT-2026";
+var MAX_DOC_BYTES = 2 * 1024 * 1024;
+function normalizeCnic(input) {
+  const d = input.replace(/[\s-]/g, "");
+  return `${d.slice(0, 5)}-${d.slice(5, 12)}-${d.slice(12, 13)}`;
+}
+function maskCnic(cnic) {
+  return cnic.replace(/^(\d{5})-(\d{7})-(\d)$/, "$1-XXXXXXX-$3");
+}
+function cnicHash(cnic) {
+  return createHash("sha256").update(CNIC_SALT + "|" + cnic).digest("hex");
+}
+function docSha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+var imageDocSchema = z5.object({
+  // base64 (≤ 2 MB after decoding ⇒ ≤ ~2.74M chars; 3M cap catches bigger
+  // payloads at parse time, the exact 2 MB byte check runs after decode)
+  data: z5.string().min(16).max(3e6, "Image too large (max 2 MB after base64 encoding)"),
+  mime: z5.enum(["image/jpeg", "image/png", "image/webp"])
+}).strict();
+var submitSchema = z5.object({
+  cnicNumber: z5.string().trim().regex(CNIC_RE, "CNIC format ghalat hai \u2014 00000-0000000-0 (13 digits)"),
+  cnicFront: imageDocSchema,
+  cnicBack: imageDocSchema,
+  stationProof: imageDocSchema.optional()
+}).strict();
+var queueQuerySchema = z5.object({
+  scope: z5.enum(["open", "decided"]).default("open")
+}).strict();
+var approveSchema = z5.object({ note: z5.string().trim().max(500).optional() }).strict();
+var rejectSchema = z5.object({ reason: z5.string().trim().min(5, "Rejection reason zaroori hai (min 5 characters)").max(500) }).strict();
+function decodeDoc(label, doc) {
+  const buf = Buffer.from(doc.data, "base64");
+  if (buf.byteLength === 0 || buf.byteLength > MAX_DOC_BYTES) {
+    throw new ApiError(
+      400,
+      "validation_error",
+      `${label}: image ${MAX_DOC_BYTES / 1024 / 1024} MB se chhoti honi chahiye (received ${buf.byteLength} bytes).`
+    );
+  }
+  const magicOk = doc.mime === "image/webp" ? buf.length > 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP" : doc.mime === "image/png" ? buf.length > 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 : buf.length > 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255;
+  if (!magicOk) {
+    throw new ApiError(400, "validation_error", `${label}: file content asli ${doc.mime} nahi hai.`);
+  }
+  return { buf, mime: doc.mime, sha: docSha256(buf), size: buf.byteLength };
+}
+var verificationsRouter = Router6();
+verificationsRouter.get(
+  "/submissions/me",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const me = req.user.profile.id;
+    const sub = (await query(
+      `SELECT s.id, s.level, s.status, s.reject_reason, s.submitted_at, s.reviewed_at,
+                s.station_name, s.station_district, s.cnic_number
+         FROM verification_submissions s
+         WHERE s.profile_id = $1 ORDER BY s.submitted_at DESC LIMIT 1`,
+      [me]
+    ))[0];
+    const docs = sub ? await query(
+      `SELECT id, doc_type, mime_type, size_bytes, uploaded_at
+           FROM verification_documents WHERE submission_id = $1 ORDER BY uploaded_at`,
+      [sub.id]
+    ) : [];
+    const biz = (await query(
+      `SELECT verification_level FROM businesses WHERE owner_id = $1
+         ORDER BY (verification_level > 0) DESC, created_at LIMIT 1`,
+      [me]
+    ))[0];
+    res.json({
+      submission: sub ? {
+        id: sub.id,
+        level: sub.level,
+        status: sub.status,
+        cnicMasked: sub.cnic_number ? maskCnic(String(sub.cnic_number)) : null,
+        rejectReason: sub.reject_reason,
+        submittedAt: sub.submitted_at,
+        reviewedAt: sub.reviewed_at,
+        stationName: sub.station_name,
+        stationDistrict: sub.station_district,
+        docs: docs.map((d) => ({
+          id: d.id,
+          docType: d.doc_type,
+          mimeType: d.mime_type,
+          sizeBytes: d.size_bytes,
+          uploadedAt: d.uploaded_at
+        }))
+      } : null,
+      verifiedLevel: Number(biz?.verification_level ?? 0)
+    });
+  })
+);
+verificationsRouter.post(
+  "/submissions",
+  requireAuth,
+  validateBody(submitSchema),
+  asyncHandler(async (req, res) => {
+    const me = req.user.profile;
+    const cnic = normalizeCnic(req.body.cnicNumber);
+    const hash = cnicHash(cnic);
+    const active = await query(
+      `SELECT id FROM verification_submissions
+       WHERE profile_id = $1 AND status IN ('draft','submitted','in_review') LIMIT 1`,
+      [me.id]
+    );
+    if (active.length) {
+      throw new ApiError(409, "already_pending", "Aapki verification pehle se pending hai \u2014 decision ka intezaar karein.");
+    }
+    const biz = (await query(
+      `SELECT id, name, company, province, district FROM businesses
+         WHERE owner_id = $1 AND status = 'active' ORDER BY created_at LIMIT 1`,
+      [me.id]
+    ))[0];
+    if (!biz) {
+      throw new ApiError(400, "no_station", "Station record nahi mila \u2014 pehle registration complete karein.");
+    }
+    const front = decodeDoc("CNIC front", req.body.cnicFront);
+    const back = decodeDoc("CNIC back", req.body.cnicBack);
+    const proof = req.body.stationProof ? decodeDoc("Station proof", req.body.stationProof) : null;
+    const dup = await query(
+      `SELECT 1 FROM verification_submissions
+       WHERE cnic_sha256 = $1 AND profile_id <> $2 AND status IN ('submitted','in_review','approved')
+       LIMIT 1`,
+      [hash, me.id]
+    );
+    const subId = await withTransaction(async (q) => {
+      const rows = await q(
+        `INSERT INTO verification_submissions
+           (profile_id, business_id, level, status, station_name, station_company,
+            station_province, station_district, cnic_number, cnic_sha256, submitted_at, updated_at)
+         VALUES ($1,$2,1,'submitted',$3,$4,$5,$6,$7,$8,now(),now())
+         RETURNING id`,
+        [me.id, biz.id, biz.name, biz.company, biz.province, biz.district, cnic, hash]
+      );
+      const sid = rows[0].id;
+      const insertDoc = (docType, d) => q(
+        `INSERT INTO verification_documents
+             (submission_id, doc_type, storage_ref, data, mime_type, size_bytes, content_sha256, cnic_sha256)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [sid, docType, `inline:${sid}:${docType}`, d.buf, d.mime, d.size, d.sha, hash]
+      );
+      await insertDoc("cnic_front", front);
+      await insertDoc("cnic_back", back);
+      if (proof) await insertDoc("station_photo", proof);
+      return sid;
+    });
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+       VALUES ($1,'verification.submit','verification_submissions',$2,$3)`,
+      [me.id, subId, { level: 1, docs: [front.mime, back.mime, ...proof ? [proof.mime] : []], cnicDuplicate: dup.length > 0 }]
+    );
+    res.status(201).json({
+      submission: { id: subId, status: "submitted", cnicMasked: maskCnic(cnic) },
+      message: "Verification submit ho gayi \u2014 admin review ke baad status update hoga."
+    });
+  })
+);
+var QUEUE_SELECT = `
+  SELECT s.id, s.level, s.status, s.submitted_at, s.station_name, s.station_company,
+         s.station_province, s.station_district, s.cnic_number, s.reject_reason,
+         p.id AS profile_id, p.display_name, p.email, p.phone, p.account_type,
+         b.verification_level AS current_level,
+         (s.cnic_number IS NOT NULL AND EXISTS (
+            SELECT 1 FROM verification_submissions s2
+            WHERE s2.cnic_sha256 = s.cnic_sha256 AND s2.profile_id <> s.profile_id
+              AND s2.status IN ('submitted','in_review','approved')
+         )) AS cnic_duplicate,
+         (SELECT json_agg(json_build_object(
+                   'id', d.id, 'docType', d.doc_type, 'mimeType', d.mime_type,
+                   'sizeBytes', d.size_bytes, 'uploadedAt', d.uploaded_at,
+                   'viewCount', d.access_count)
+                 ORDER BY d.uploaded_at)
+          FROM verification_documents d WHERE d.submission_id = s.id) AS docs
+  FROM verification_submissions s
+  JOIN profiles p ON p.id = s.profile_id
+  LEFT JOIN businesses b ON b.id = s.business_id`;
+function mapQueueRow(r) {
+  return {
+    id: r.id,
+    level: r.level,
+    status: r.status,
+    submittedAt: r.submitted_at,
+    station: {
+      name: r.station_name,
+      company: r.station_company,
+      province: r.station_province,
+      district: r.station_district
+    },
+    cnicNumber: r.cnic_number,
+    // full CNIC — admin-only endpoint
+    rejectReason: r.reject_reason,
+    member: {
+      id: r.profile_id,
+      displayName: r.display_name,
+      email: r.email,
+      phone: r.phone,
+      accountType: r.account_type,
+      currentLevel: Number(r.current_level ?? 0)
+    },
+    cnicDuplicate: r.cnic_duplicate === true,
+    docs: r.docs ?? []
+  };
+}
+verificationsRouter.get(
+  "/admin/queue",
+  requireAuth,
+  requireRole("admin"),
+  validateQuery(queueQuerySchema),
+  asyncHandler(async (req, res) => {
+    const open = await query(`${QUEUE_SELECT} WHERE s.status IN ('submitted','in_review') ORDER BY s.submitted_at ASC LIMIT 100`);
+    const decided = await query(
+      `${QUEUE_SELECT} WHERE s.status IN ('approved','rejected') ORDER BY s.updated_at DESC LIMIT 20`
+    );
+    res.json({
+      queue: open.map(mapQueueRow),
+      decided: decided.map(mapQueueRow)
+    });
+  })
+);
+verificationsRouter.get(
+  "/admin/documents/:id",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const id = z5.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid document id.");
+    const doc = (await query(
+      `SELECT d.id, d.doc_type, d.mime_type, d.data, d.size_bytes, s.profile_id AS owner_profile_id
+         FROM verification_documents d
+         JOIN verification_submissions s ON s.id = d.submission_id
+         WHERE d.id = $1 LIMIT 1`,
+      [id.data]
+    ))[0];
+    if (!doc) throw new ApiError(404, "not_found", "Document not found.");
+    await withTransaction(async (q) => {
+      await q(
+        `INSERT INTO verification_document_views (document_id, viewer_profile_id, ip)
+         VALUES ($1,$2,NULLIF($3,'')::inet)`,
+        [doc.id, req.user.profile.id, req.ip ?? ""]
+      );
+      await q(
+        `UPDATE verification_documents
+         SET last_accessed_by = $2, last_accessed_at = now(), access_count = access_count + 1
+         WHERE id = $1`,
+        [doc.id, req.user.profile.id]
+      );
+      await q(
+        `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+         VALUES ($1,'verification.document_view','verification_documents',$2,$3)`,
+        [req.user.profile.id, doc.id, { docType: doc.doc_type, ownerProfileId: doc.owner_profile_id }]
+      );
+    });
+    res.setHeader("Content-Type", String(doc.mime_type));
+    res.setHeader("Cache-Control", "no-store, private");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Length", String(doc.size_bytes));
+    res.status(200).send(doc.data);
+  })
+);
+async function loadSubmissionForReview(id) {
+  const sub = (await query(
+    `SELECT s.id, s.status, s.profile_id, s.business_id, s.level, s.cnic_number
+       FROM verification_submissions s WHERE s.id = $1 LIMIT 1`,
+    [id]
+  ))[0];
+  if (!sub) throw new ApiError(404, "not_found", "Submission not found.");
+  return sub;
+}
+function assertReviewable(sub, adminProfileId) {
+  if (sub.profile_id === adminProfileId) {
+    throw new ApiError(403, "self_review_blocked", "Admin apni hi submission approve/reject nahi kar sakta.");
+  }
+  if (!["submitted", "in_review"].includes(String(sub.status))) {
+    throw new ApiError(409, "already_decided", "Is submission par decision ho chuka hai.");
+  }
+}
+verificationsRouter.post(
+  "/admin/submissions/:id/approve",
+  requireAuth,
+  requireRole("admin"),
+  validateBody(approveSchema),
+  asyncHandler(async (req, res) => {
+    const id = z5.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid submission id.");
+    const sub = await loadSubmissionForReview(id.data);
+    assertReviewable(sub, req.user.profile.id);
+    await withTransaction(async (q) => {
+      await q(
+        `UPDATE verification_submissions
+         SET status='approved', reviewed_by=$2, reviewed_at=now(), updated_at=now()
+         WHERE id=$1`,
+        [sub.id, req.user.profile.id]
+      );
+      await q(
+        `UPDATE businesses SET verification_level = 1, verified_at = now(), updated_at = now()
+         WHERE id = $1`,
+        [sub.business_id]
+      );
+      await q(
+        `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+         VALUES ($1,'verification.approve','verification_submissions',$2,$3)`,
+        [req.user.profile.id, sub.id, { level: 1, note: req.body.note ?? null, memberProfileId: sub.profile_id }]
+      );
+    });
+    res.json({
+      submission: { id: sub.id, status: "approved" },
+      message: "Approved \u2014 member ab Level 1 Verified Station hai (badge + posting unlocked)."
+    });
+  })
+);
+verificationsRouter.post(
+  "/admin/submissions/:id/reject",
+  requireAuth,
+  requireRole("admin"),
+  validateBody(rejectSchema),
+  asyncHandler(async (req, res) => {
+    const id = z5.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid submission id.");
+    const sub = await loadSubmissionForReview(id.data);
+    assertReviewable(sub, req.user.profile.id);
+    await withTransaction(async (q) => {
+      await q(
+        `UPDATE verification_submissions
+         SET status='rejected', reject_reason=$3, reviewed_by=$2, reviewed_at=now(), updated_at=now()
+         WHERE id=$1`,
+        [sub.id, req.user.profile.id, req.body.reason]
+      );
+      await q(
+        `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+         VALUES ($1,'verification.reject','verification_submissions',$2,$3)`,
+        [req.user.profile.id, sub.id, { reason: req.body.reason, memberProfileId: sub.profile_id }]
+      );
+    });
+    res.json({ submission: { id: sub.id, status: "rejected", rejectReason: req.body.reason } });
+  })
+);
+
+// backend/src/routes/v1/admin.ts
+import { Router as Router7 } from "express";
+import { z as z6 } from "zod";
+var listQuerySchema3 = z6.object({
+  q: z6.string().trim().max(80).optional(),
+  status: z6.enum(["active", "suspended", "all"]).default("all"),
+  page: z6.coerce.number().int().min(1).default(1),
+  limit: z6.coerce.number().int().min(1).max(50).default(50)
+}).strict();
+var suspendSchema = z6.object({ reason: z6.string().trim().min(5, "Reason zaroori hai (min 5 characters)").max(500) }).strict();
+var reactivateSchema = z6.object({ note: z6.string().trim().max(500).optional() }).strict();
+var adminRouter = Router7();
+adminRouter.use(requireAuth, requireRole("admin"));
+function effectiveRole(dbRole, email) {
+  return email && config.adminEmails.has(email.trim().toLowerCase()) ? "admin" : dbRole;
+}
+adminRouter.get(
+  "/members",
+  validateQuery(listQuerySchema3),
+  asyncHandler(async (req, res) => {
+    const q = req.query.q?.trim() ?? "";
+    const status = req.query.status;
+    const page = Number(req.query.page);
+    const limit = Number(req.query.limit);
+    const params = [limit, (page - 1) * limit];
+    let where = `p.status <> 'deletion_requested'`;
+    if (status !== "all") {
+      params.push(status);
+      where += ` AND p.status = $${params.length}`;
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const n = params.length;
+      where += ` AND (p.display_name ILIKE $${n} OR p.email ILIKE $${n} OR p.phone ILIKE $${n} OR b.name ILIKE $${n})`;
+    }
+    const rows = await query(
+      `SELECT p.id, p.display_name, p.email, p.phone, p.account_type, p.role AS db_role,
+              p.status, p.province, p.district, p.suspended_reason, p.suspended_until, p.created_at,
+              b.name AS business_name, b.verification_level
+       FROM profiles p
+       LEFT JOIN businesses b ON b.owner_id = p.id
+       WHERE ${where}
+       ORDER BY (b.verification_level > 0) DESC, p.created_at DESC
+       LIMIT $1 OFFSET $2`,
+      params
+    );
+    res.json({
+      members: rows.map((r) => ({
+        id: r.id,
+        displayName: r.display_name,
+        email: r.email,
+        phone: r.phone,
+        accountType: r.account_type,
+        role: effectiveRole(String(r.db_role), r.email),
+        status: r.status,
+        province: r.province,
+        district: r.district,
+        suspendedReason: r.suspended_reason,
+        suspendedUntil: r.suspended_until,
+        createdAt: r.created_at,
+        business: r.business_name ? { name: r.business_name, verificationLevel: Number(r.verification_level ?? 0) } : null
+      })),
+      page,
+      limit
+    });
+  })
+);
+async function loadMember(id) {
+  const m = (await query(`SELECT id, email, status FROM profiles WHERE id = $1 LIMIT 1`, [id]))[0];
+  if (!m) throw new ApiError(404, "not_found", "Member not found.");
+  return m;
+}
+adminRouter.post(
+  "/members/:id/suspend",
+  validateBody(suspendSchema),
+  asyncHandler(async (req, res) => {
+    const id = z6.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid member id.");
+    const m = await loadMember(id.data);
+    if (m.id === req.user.profile.id) {
+      throw new ApiError(403, "self_action_blocked", "Admin apna khud ka account is endpoint se suspend nahi kar sakta.");
+    }
+    if (m.email && config.adminEmails.has(String(m.email).trim().toLowerCase())) {
+      throw new ApiError(403, "admin_protected", "ADMIN_EMAILS wale account ko is endpoint se suspend nahi kiya ja sakta.");
+    }
+    if (m.status === "suspended") {
+      throw new ApiError(409, "already_suspended", "Yeh account pehle se suspended hai.");
+    }
+    await query(
+      `UPDATE profiles SET status='suspended', suspended_reason=$2, suspended_until=NULL, updated_at=now() WHERE id=$1`,
+      [m.id, req.body.reason]
+    );
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+       VALUES ($1,'member.suspend','profiles',$2,$3)`,
+      [req.user.profile.id, m.id, { reason: req.body.reason }]
+    );
+    res.json({ member: { id: m.id, status: "suspended" }, message: "Account suspended \u2014 user ko sign-in par friendly message milegi." });
+  })
+);
+adminRouter.post(
+  "/members/:id/reactivate",
+  validateBody(reactivateSchema),
+  asyncHandler(async (req, res) => {
+    const id = z6.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid member id.");
+    const m = await loadMember(id.data);
+    if (m.status !== "suspended") {
+      throw new ApiError(409, "not_suspended", "Yeh account suspended nahi hai.");
+    }
+    await query(
+      `UPDATE profiles SET status='active', suspended_reason=NULL, suspended_until=NULL, updated_at=now() WHERE id=$1`,
+      [m.id]
+    );
+    await query(
+      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+       VALUES ($1,'member.reactivate','profiles',$2,$3)`,
+      [req.user.profile.id, m.id, { note: req.body.note ?? null }]
+    );
+    res.json({ member: { id: m.id, status: "active" }, message: "Account dobara active \u2014 user ab sign-in kar sakta hai." });
+  })
+);
+
+// backend/src/routes/v1/stubs.ts
+import { Router as Router8 } from "express";
 function notImplemented(feature, stage) {
   return asyncHandler(async (_req, res) => {
     res.status(501).json({
@@ -744,98 +1361,101 @@ function notImplemented(feature, stage) {
     });
   });
 }
-var businessesRouter = Router5();
-businessesRouter.get("/", notImplemented("Business directory (stations)", "P1"));
-businessesRouter.get("/:id", notImplemented("Station profile", "P1"));
-businessesRouter.patch("/:id", notImplemented("Station profile update", "P1"));
-var verificationsRouter = Router5();
-verificationsRouter.post("/submissions", notImplemented("Submit Level 1/2 verification", "P1"));
-verificationsRouter.get("/submissions/me", notImplemented("My verification status", "P1"));
-verificationsRouter.post("/submissions/:id/documents", notImplemented("Upload verification document", "P1"));
-verificationsRouter.get("/admin/submissions", notImplemented("Admin verification queue", "P1"));
-var membershipsRouter = Router5();
+var membershipsRouter = Router8();
 membershipsRouter.get("/me", notImplemented("My membership + plan details", "P2"));
 membershipsRouter.post("/", notImplemented("Start a membership purchase", "P2"));
-var paymentsRouter = Router5();
+var paymentsRouter = Router8();
 paymentsRouter.post("/intents", notImplemented("Create a payment intent (reference + instructions)", "P2"));
 paymentsRouter.post("/:id/proof", notImplemented("Submit payment proof (transaction id + document)", "P2"));
 paymentsRouter.get("/me", notImplemented("My payment history", "P2"));
 paymentsRouter.post("/admin/:id/review", notImplemented("Admin confirm/reject payment (server-side only)", "P2"));
-var alertsRouter = Router5();
+var alertsRouter = Router8();
 alertsRouter.get("/", notImplemented("Industry alerts", "P2"));
 alertsRouter.post("/admin", notImplemented("Publish an official alert (admin)", "P2"));
-var notificationsRouter = Router5();
+var notificationsRouter = Router8();
 notificationsRouter.get("/", notImplemented("In-app notifications", "P2"));
 notificationsRouter.post("/:id/read", notImplemented("Mark notification read", "P2"));
 notificationsRouter.post("/device-token", notImplemented("Register FCM device token", "P2"));
-var accountDeletionRouter = Router5();
+var accountDeletionRouter = Router8();
 accountDeletionRouter.post(
   "/request",
   notImplemented("Account deletion request (Play Store requirement)", "P2")
 );
 
-// src/index.ts
-initFirebase();
-var app = express();
-app.disable("x-powered-by");
-app.use(helmet());
-app.set("trust proxy", 1);
-var allowedOrigins = new Set(config.corsOrigins);
-if (config.allowCapacitorOrigin) {
-  allowedOrigins.add("https://localhost");
-  allowedOrigins.add("capacitor://localhost");
+// backend/src/index.ts
+function createApp() {
+  initFirebase();
+  const app2 = express();
+  app2.disable("x-powered-by");
+  app2.use(helmet());
+  app2.set("trust proxy", 1);
+  const allowedOrigins = new Set(config.corsOrigins);
+  if (config.allowCapacitorOrigin) {
+    allowedOrigins.add("https://localhost");
+    allowedOrigins.add("capacitor://localhost");
+  }
+  app2.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && !allowedOrigins.has(origin)) {
+      res.status(403).json({
+        error: "origin_forbidden",
+        message: "This origin is not allowed to call the DealerHub PK API."
+      });
+      return;
+    }
+    next();
+  });
+  app2.use(
+    cors({
+      origin: true,
+      // already gated by the 403 guard above
+      methods: ["GET", "POST", "PATCH", "DELETE"],
+      maxAge: 86400
+    })
+  );
+  app2.use("/api/v1/verifications", express.json({ limit: "12mb" }));
+  app2.use(express.json({ limit: "1mb" }));
+  app2.use("/", healthRouter);
+  app2.use("/api/v1", apiLimiter);
+  const v1 = express.Router();
+  v1.use(healthRouter);
+  v1.use("/auth", authLimiter, authRouter);
+  v1.use("/profiles", profilesRouter);
+  v1.use("/businesses", businessesRouter);
+  v1.use("/verifications", uploadLimiter, verificationsRouter);
+  v1.use("/admin", adminRouter);
+  v1.use("/posts", postsRouter);
+  v1.use("/memberships", membershipsRouter);
+  v1.use("/payments", paymentsRouter);
+  v1.use("/alerts", alertsRouter);
+  v1.use("/notifications", notificationsRouter);
+  v1.use("/account-deletion", accountDeletionRouter);
+  app2.use("/api/v1", v1);
+  app2.use("/api/v1/posts", writeLimiter);
+  app2.use((_req, res) => {
+    res.status(404).json({ error: "not_found", message: "Unknown endpoint. API base is /api/v1." });
+  });
+  app2.use(errorMiddleware);
+  return app2;
 }
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin && !allowedOrigins.has(origin)) {
-    res.status(403).json({
-      error: "origin_forbidden",
-      message: "This origin is not allowed to call the DealerHub PK API."
-    });
-    return;
-  }
-  next();
-});
-app.use(
-  cors({
-    origin: true,
-    // already gated by the 403 guard above
-    methods: ["GET", "POST", "PATCH", "DELETE"],
-    maxAge: 86400
-  })
-);
-app.use(express.json({ limit: "1mb" }));
-app.use("/", healthRouter);
-app.use("/api/v1", apiLimiter);
-var v1 = express.Router();
-v1.use(healthRouter);
-v1.use("/auth", authLimiter, authRouter);
-v1.use("/profiles", profilesRouter);
-v1.use("/businesses", businessesRouter);
-v1.use("/verifications", verificationsRouter);
-v1.use("/posts", postsRouter);
-v1.use("/memberships", membershipsRouter);
-v1.use("/payments", paymentsRouter);
-v1.use("/alerts", alertsRouter);
-v1.use("/notifications", notificationsRouter);
-v1.use("/account-deletion", accountDeletionRouter);
-app.use("/api/v1", v1);
-app.use("/api/v1/posts", writeLimiter);
-app.use((_req, res) => {
-  res.status(404).json({ error: "not_found", message: "Unknown endpoint. API base is /api/v1." });
-});
-app.use(errorMiddleware);
-var index_default = app;
-if (!process.env.VERCEL) app.listen(config.port, () => {
-  const caps = [
-    `db=${config.databaseUrl ? "configured" : "NOT configured"}`,
-    "firebase=" + (config.firebaseServiceAccount ? "service-account" : "project-id-only (verify-only)")
-  ].join(" ");
-  console.log(`[api] DealerHub PK backend v0.1.0 listening on :${config.port} (${caps})`);
-  if (!config.databaseUrl) {
-    console.log("[api] NOTE: DATABASE_URL is not set \u2014 endpoints that need the database will answer 503 (never fake data).");
-  }
-});
+var app = createApp();
+if (!process.env.VERCEL) {
+  app.listen(config.port, () => {
+    const caps = [
+      `db=${config.databaseUrl ? "configured" : "NOT configured"}`,
+      "firebase=" + (config.firebaseServiceAccount ? "service-account" : "project-id-only (verify-only)"),
+      `adminEmails=${config.adminEmails.size > 0 ? "configured" : "NOT configured"}`
+    ].join(" ");
+    console.log(`[api] DealerHub PK backend v0.2.0 listening on :${config.port} (${caps})`);
+    if (!config.databaseUrl) {
+      console.log("[api] NOTE: DATABASE_URL is not set \u2014 endpoints that need the database will answer 503 (never fake data).");
+    }
+    if (config.adminEmails.size === 0) {
+      console.log("[api] NOTE: ADMIN_EMAILS is not set \u2014 no account will get the admin role.");
+    }
+  });
+}
 export {
-  index_default as default
+  app,
+  createApp
 };

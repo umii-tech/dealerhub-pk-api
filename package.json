@@ -1,12 +1,13 @@
 {
-  "name": "dealerhub-pk-api",
-  "version": "1.2.0",
+  "name": "dealerhub-api",
+  "version": "0.2.0",
   "private": true,
+  "description": "DealerHub PK API — Express app served as a Vercel serverless function. API base /api/v1.",
   "type": "module",
   "engines": { "node": ">=20" },
   "scripts": {
     "start": "node server.mjs",
-    "migrate": "node migrate.mjs"
+    "migrate": "node migrate-lib.mjs"
   },
   "dependencies": {
     "cors": "^2.8.5",
