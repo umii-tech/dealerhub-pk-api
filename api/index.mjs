@@ -30,6 +30,13 @@ function ensureMigrations() {
 }
 
 export default async function handler(req, res) {
+  // Health checks never wait on migrations (they were blocking first
+  // request for seconds on cold start); kick migrations off in background.
+  const path = (req.url || "").split("?")[0];
+  if (path.endsWith("/healthz")) {
+    void ensureMigrations();
+    return app(req, res);
+  }
   await ensureMigrations();
   return app(req, res);
 }

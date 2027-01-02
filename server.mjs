@@ -232,9 +232,10 @@ function dbPool() {
     pool = new Pool({
       connectionString: config.databaseUrl,
       ssl: sslOptions(config.databaseUrl),
-      max: 10,
-      idleTimeoutMillis: 3e4,
-      connectionTimeoutMillis: 1e4
+      max: 3,
+      idleTimeoutMillis: 1e4,
+      connectionTimeoutMillis: 5e3,
+      keepAlive: true
     });
     pool.on("error", (e) => console.error("[db] idle client error:", e.message));
   }
@@ -265,18 +266,25 @@ async function withTransaction(fn) {
 
 // backend/src/routes/health.ts
 var VERSION = "0.2.0";
+var healthCache = { at: 0, database: "not_configured", detail: void 0 };
 async function report() {
-  let database = "not_configured";
-  let detail;
-  if (capabilities.database) {
-    try {
-      await query("SELECT 1");
-      database = "ok";
-    } catch (e) {
-      database = "error";
-      detail = e instanceof Error ? e.message : String(e);
+  // Cache the DB probe for 30s: health checks must stay fast and must not
+  // wake/queue on the database on every ping.
+  if (Date.now() - healthCache.at > 3e4) {
+    let database = "not_configured";
+    let detail;
+    if (capabilities.database) {
+      try {
+        await query("SELECT 1");
+        database = "ok";
+      } catch (e) {
+        database = "error";
+        detail = e instanceof Error ? e.message : String(e);
+      }
     }
+    healthCache = { at: Date.now(), database, detail };
   }
+  const { database, detail } = healthCache;
   return {
     status: database === "ok" && capabilities.firebaseAdmin ? "ok" : "degraded",
     version: VERSION,
@@ -471,20 +479,25 @@ authRouter.post(
         }
       });
     }
-    const profile = (await query("SELECT * FROM profiles WHERE id = $1", [user.profile.id]))[0];
-    const business = (await query(
-      `SELECT id, name, company, category, province, district, address, verification_level,
-                featured_until, status, created_at
-         FROM businesses WHERE owner_id = $1 ORDER BY created_at LIMIT 1`,
-      [user.profile.id]
-    ))[0];
-    const membership = (await query(
-      `SELECT m.id, p.code AS plan_code, p.name AS plan_name, m.status, m.expires_at, m.grace_until
-         FROM memberships m JOIN membership_plans p ON p.id = m.plan_id
-         WHERE m.profile_id = $1 AND m.status IN ('active','grace')
-         ORDER BY m.expires_at DESC NULLS LAST LIMIT 1`,
-      [user.profile.id]
-    ))[0];
+    const [profileRows, businessRows, membershipRows] = await Promise.all([
+      query("SELECT * FROM profiles WHERE id = $1", [user.profile.id]),
+      query(
+        `SELECT id, name, company, category, province, district, address, verification_level,
+                  featured_until, status, created_at
+           FROM businesses WHERE owner_id = $1 ORDER BY created_at LIMIT 1`,
+        [user.profile.id]
+      ),
+      query(
+        `SELECT m.id, p.code AS plan_code, p.name AS plan_name, m.status, m.expires_at, m.grace_until
+           FROM memberships m JOIN membership_plans p ON p.id = m.plan_id
+           WHERE m.profile_id = $1 AND m.status IN ('active','grace')
+           ORDER BY m.expires_at DESC NULLS LAST LIMIT 1`,
+        [user.profile.id]
+      )
+    ]);
+    const profile = profileRows[0];
+    const business = businessRows[0];
+    const membership = membershipRows[0];
     res.json({
       user: {
         uid: user.uid,
@@ -746,19 +759,24 @@ postsRouter.post(
     const id = z3.string().uuid().safeParse(req.params.id);
     if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
     const me = req.user.profile.id;
-    const exists = await query(
-      "SELECT id FROM posts WHERE id = $1 AND hidden = false",
-      [id.data]
+    const rows = await query(
+      `WITH post AS (SELECT id FROM posts WHERE id = $1 AND hidden = false),
+       deleted AS (
+         DELETE FROM post_reactions
+          WHERE post_id = $1 AND profile_id = $2 AND EXISTS (SELECT 1 FROM post)
+         RETURNING 1
+       ),
+       inserted AS (
+         INSERT INTO post_reactions (post_id, profile_id)
+         SELECT $1, $2 FROM post WHERE NOT EXISTS (SELECT 1 FROM deleted)
+         ON CONFLICT DO NOTHING RETURNING 1
+       )
+       SELECT EXISTS (SELECT 1 FROM post) AS post_exists,
+              EXISTS (SELECT 1 FROM inserted) AS liked`,
+      [id.data, me]
     );
-    if (exists.length === 0) throw new ApiError(404, "not_found", "Post not found.");
-    const already = await query("SELECT 1 FROM post_reactions WHERE post_id = $1 AND profile_id = $2", [id.data, me]);
-    if (already.length > 0) {
-      await query("DELETE FROM post_reactions WHERE post_id = $1 AND profile_id = $2", [id.data, me]);
-      res.json({ liked: false });
-    } else {
-      await query("INSERT INTO post_reactions (post_id, profile_id) VALUES ($1,$2)", [id.data, me]);
-      res.json({ liked: true });
-    }
+    if (!rows[0]?.post_exists) throw new ApiError(404, "not_found", "Post not found.");
+    res.json({ liked: rows[0].liked === true });
   })
 );
 postsRouter.get(
@@ -772,7 +790,11 @@ postsRouter.get(
               b.verification_level
        FROM comments c
        JOIN profiles a ON a.id = c.author_id AND a.status = 'active'
-       LEFT JOIN businesses b ON b.owner_id = a.id
+       LEFT JOIN LATERAL (
+         SELECT name, verification_level FROM businesses
+          WHERE owner_id = a.id AND status = 'active'
+          ORDER BY verification_level DESC, created_at LIMIT 1
+       ) b ON true
        WHERE c.post_id = $1 AND c.hidden = false
        ORDER BY c.created_at ASC LIMIT 100`,
       [id.data]
@@ -788,20 +810,32 @@ postsRouter.post(
     const id = z3.string().uuid().safeParse(req.params.id);
     if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
     const me = req.user.profile;
-    const lvl = await authorVerificationLevel(me.id);
+    const [lvl, exists] = await Promise.all([
+      authorVerificationLevel(me.id),
+      query("SELECT id FROM posts WHERE id = $1 AND hidden = false", [id.data])
+    ]);
     if (lvl < 1) {
       throw new ApiError(403, "verification_required", "Only verified members can comment.");
     }
-    const exists = await query(
-      "SELECT id FROM posts WHERE id = $1 AND hidden = false",
-      [id.data]
-    );
     if (exists.length === 0) throw new ApiError(404, "not_found", "Post not found.");
     const row = (await query(
       `INSERT INTO comments (post_id, author_id, text) VALUES ($1,$2,$3) RETURNING id, created_at`,
       [id.data, me.id, req.body.text]
     ))[0];
-    res.status(201).json({ id: row.id, text: req.body.text, createdAt: row.created_at });
+    res.status(201).json({
+      id: row.id,
+      text: req.body.text,
+      createdAt: row.created_at,
+      comment: {
+        id: row.id,
+        text: req.body.text,
+        created_at: row.created_at,
+        author_id: me.id,
+        display_name: me.display_name,
+        business_name: null,
+        verification_level: lvl
+      }
+    });
   })
 );
 
