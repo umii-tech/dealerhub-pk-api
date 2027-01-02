@@ -201,9 +201,13 @@ var uploadLimiter = rateLimit({
   limit: config.rateLimit.uploadMax,
   standardHeaders: "draft-7",
   legacyHeaders: false,
+  // Applied ONLY on POST /verifications/submissions, after requireAuth, so
+  // the key is the signed-in profile. GET status checks are never limited.
+  keyGenerator: (req) => req.user?.profile?.id ?? `ip:${req.ip}`,
+  validate: { keyGeneratorIpFallback: false },
   message: {
     error: "rate_limited",
-    message: "Bohat zyada upload attempts \u2014 ek ghante baad dobara try karein."
+    message: "Too many verification submissions. Please try again after one hour."
   }
 });
 
@@ -396,24 +400,53 @@ authRouter.post(
            phone = COALESCE(NULLIF($2, ''), phone),
            province = COALESCE(NULLIF($3, ''), province),
            district = COALESCE(NULLIF($4, ''), district),
+           account_type = COALESCE($5, account_type),
            updated_at = now()
-         WHERE id = $5 AND (display_name IS NULL OR phone IS NULL OR province IS NULL OR district IS NULL)`,
+         WHERE id = $6`,
         [
           body.displayName ?? null,
           body.phone ?? null,
           body.province ?? null,
           body.district ?? null,
+          body.accountType ?? null,
           user.profile.id
         ]
       );
     }
-    if (body.businessName) {
+    if (body.businessName || body.companyName || body.stationAddress) {
       await withTransaction(async (q) => {
         const existing = await q(
-          "SELECT id FROM businesses WHERE owner_id = $1 LIMIT 1",
+          "SELECT id FROM businesses WHERE owner_id = $1 ORDER BY created_at LIMIT 1",
           [user.profile.id]
         );
-        if (existing.length === 0) {
+        if (existing.length > 0) {
+          // Update the dealer's own station details. verification_level,
+          // verified_at, status and role are server-controlled and are
+          // never touched here.
+          await q(
+            `UPDATE businesses SET
+               name = COALESCE(NULLIF($2, ''), name),
+               company = COALESCE(NULLIF($3, ''), company),
+               category = COALESCE($4, category),
+               province = COALESCE(NULLIF($5, ''), province),
+               district = COALESCE(NULLIF($6, ''), district),
+               address = COALESCE(NULLIF($7, ''), address),
+               contact_phone = COALESCE(NULLIF($8, ''), contact_phone),
+               updated_at = now()
+             WHERE id = $1 AND owner_id = $9`,
+            [
+              existing[0].id,
+              body.businessName ?? null,
+              body.companyName ?? null,
+              body.accountType ?? null,
+              body.province ?? null,
+              body.district ?? null,
+              body.stationAddress ?? null,
+              body.phone ?? null,
+              user.profile.id
+            ]
+          );
+        } else if (body.businessName) {
           const biz = await q(
             `INSERT INTO businesses
                (owner_id, name, company, category, province, district, address, contact_phone)
@@ -985,6 +1018,7 @@ verificationsRouter.get(
 verificationsRouter.post(
   "/submissions",
   requireAuth,
+  uploadLimiter,
   validateBody(submitSchema),
   asyncHandler(async (req, res) => {
     const me = req.user.profile;
@@ -1422,7 +1456,7 @@ function createApp() {
   v1.use("/auth", authLimiter, authRouter);
   v1.use("/profiles", profilesRouter);
   v1.use("/businesses", businessesRouter);
-  v1.use("/verifications", uploadLimiter, verificationsRouter);
+  v1.use("/verifications", verificationsRouter); // uploadLimiter is POST-only inside the router
   v1.use("/admin", adminRouter);
   v1.use("/posts", postsRouter);
   v1.use("/memberships", membershipsRouter);

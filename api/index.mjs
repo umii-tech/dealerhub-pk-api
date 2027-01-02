@@ -1,5 +1,35 @@
 // DealerHub PK — Vercel serverless entry.
-// Imports the Express app from the bundled server.mjs (which does NOT listen
-// when running on Vercel) and exports it as the function handler.
+// Runs pending DB migrations once per cold start (memoized) before the
+// first request is handled, so schema fixes (e.g. migration 0008
+// verification columns) actually reach the live Neon database. Migration
+// failure is logged but never kills the app: health and already-migrated
+// endpoints keep working, and the next cold start retries.
 import { app } from "../server.mjs";
-export default app;
+import { runMigrations } from "../migrate-lib.mjs";
+
+let migrationsPromise = null;
+
+function ensureMigrations() {
+  if (!migrationsPromise) {
+    migrationsPromise = (async () => {
+      if (!process.env.DATABASE_URL) {
+        console.error("[api] DATABASE_URL not set — skipping migrations.");
+        return;
+      }
+      try {
+        const result = await runMigrations(process.env.DATABASE_URL, () => {});
+        if (result.applied.length > 0) {
+          console.log("[api] Migrations applied:", result.applied.join(", "));
+        }
+      } catch (err) {
+        console.error("[api] Migration failed (app continues):", err?.message ?? err);
+      }
+    })();
+  }
+  return migrationsPromise;
+}
+
+export default async function handler(req, res) {
+  await ensureMigrations();
+  return app(req, res);
+}
