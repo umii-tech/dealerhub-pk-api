@@ -331,11 +331,23 @@ async function requireAuth(req, _res, next) {
       profile = created[0];
     }
     if (profile.status === "suspended") {
-      throw new ApiError(
-        403,
-        "account_suspended",
-        "This account is suspended. Contact support (support@dealerhub.pk) to appeal."
-      );
+      const until = profile.suspended_until ? new Date(profile.suspended_until) : null;
+      if (until && until.getTime() <= Date.now()) {
+        // Temporary block expired: auto-reactivate.
+        await query(
+          "UPDATE profiles SET status='active', suspended_reason=NULL, suspended_until=NULL, updated_at=now() WHERE id=$1",
+          [profile.id]
+        );
+        profile = { ...profile, status: "active", suspended_reason: null, suspended_until: null };
+      } else {
+        throw new ApiError(
+          403,
+          "account_suspended",
+          until
+            ? `Your account is temporarily blocked until ${until.toISOString().slice(0, 10)}. Reason: ${profile.suspended_reason ?? "policy violation"}.`
+            : `Your account is blocked. Reason: ${profile.suspended_reason ?? "policy violation"}. Contact the admin to appeal.`
+        );
+      }
     }
     if (envAdmin(user.email ?? profile.email, user.emailVerified)) {
       profile = { ...profile, role: "admin" };
@@ -1290,6 +1302,10 @@ verificationsRouter.post(
          VALUES ($1,'verification.reject','verification_submissions',$2,$3)`,
         [req.user.profile.id, sub.id, { reason: req.body.reason, memberProfileId: sub.profile_id }]
       );
+      await q(
+        `INSERT INTO user_violations (user_id, type, reason, actor_id) VALUES ($1,'verification_rejected',$2,$3)`,
+        [sub.profile_id, req.body.reason, req.user.profile.id]
+      );
     });
     res.json({ submission: { id: sub.id, status: "rejected", rejectReason: req.body.reason } });
   })
@@ -1429,6 +1445,239 @@ function notImplemented(feature, stage) {
     });
   });
 }
+
+// ---- Admin dashboard: rates, users, block, violations, stats ----
+// Every admin action writes audit_logs + (for user actions) user_violations.
+async function recordViolation(q, userId, type, reason, actorId) {
+  await q(
+    `INSERT INTO user_violations (user_id, type, reason, actor_id) VALUES ($1,$2,$3,$4)`,
+    [userId, type, reason ?? null, actorId]
+  );
+}
+async function audit(q, actorId, action, entityType, entityId, details) {
+  await q(
+    `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details) VALUES ($1,$2,$3,$4,$5)`,
+    [actorId, action, entityType, entityId, details ?? {}]
+  );
+}
+function mapRate(r) {
+  return r ? {
+    id: r.id,
+    petrol: Number(r.petrol),
+    diesel: Number(r.diesel),
+    effectiveDate: r.effective_date,
+    source: r.source,
+    publishedBy: r.published_by_name ?? null,
+    createdAt: r.created_at
+  } : null;
+}
+var rateSchema = z6.object({
+  petrol: z6.number().positive().max(2000),
+  diesel: z6.number().positive().max(2000),
+  effectiveDate: z6.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Effective date required (YYYY-MM-DD)"),
+  source: z6.string().trim().min(2).max(200)
+}).strict();
+adminRouter.get("/stats", asyncHandler(async (_req, res) => {
+  const rows = await query(
+    `SELECT
+       (SELECT COUNT(*) FROM profiles WHERE status <> 'deletion_requested') AS users,
+       (SELECT COUNT(DISTINCT owner_id) FROM businesses WHERE verification_level > 0 AND status='active') AS verified,
+       (SELECT COUNT(*) FROM verification_submissions WHERE status IN ('submitted','in_review')) AS pending,
+       (SELECT COUNT(*) FROM posts WHERE hidden = false) AS posts,
+       (SELECT COUNT(*) FROM profiles WHERE status = 'suspended' AND (suspended_until IS NULL OR suspended_until > now())) AS blocked`
+  );
+  const r = rows[0];
+  res.json({ stats: {
+    users: Number(r.users), verified: Number(r.verified), pending: Number(r.pending),
+    posts: Number(r.posts), blocked: Number(r.blocked)
+  }});
+}));
+adminRouter.get("/rates", asyncHandler(async (_req, res) => {
+  const rows = await query(
+    `SELECT fr.*, p.display_name AS published_by_name FROM fuel_rates fr
+     LEFT JOIN profiles p ON p.id = fr.published_by
+     ORDER BY fr.effective_date DESC, fr.created_at DESC LIMIT 30`
+  );
+  res.json({ rates: rows.map(mapRate), latest: mapRate(rows[0]) });
+}));
+adminRouter.post("/rates", validateBody(rateSchema), asyncHandler(async (req, res) => {
+  const row = await withTransaction(async (q) => {
+    const inserted = await q(
+      `INSERT INTO fuel_rates (petrol, diesel, effective_date, source, published_by)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [req.body.petrol, req.body.diesel, req.body.effectiveDate, req.body.source, req.user.profile.id]
+    );
+    await audit(q, req.user.profile.id, "rates.publish", "fuel_rates", inserted[0].id, req.body);
+    return inserted[0];
+  });
+  res.status(201).json({ rate: mapRate(row) });
+}));
+var usersQuerySchema = z6.object({
+  q: z6.string().trim().max(80).optional(),
+  status: z6.enum(["active", "suspended", "all"]).default("all"),
+  verified: z6.enum(["yes", "no", "all"]).default("all"),
+  page: z6.coerce.number().int().min(1).default(1),
+  limit: z6.coerce.number().int().min(1).max(50).default(50)
+}).strict();
+adminRouter.get("/users", validateQuery(usersQuerySchema), asyncHandler(async (req, res) => {
+  const { q, status, verified, page, limit } = req.query;
+  const params = [limit, (page - 1) * limit];
+  let where = `p.status <> 'deletion_requested'`;
+  if (status !== "all") { params.push(status); where += ` AND p.status = $${params.length}`; }
+  if (q) {
+    params.push(`%${q}%`);
+    const n = params.length;
+    where += ` AND (p.display_name ILIKE $${n} OR p.email ILIKE $${n} OR p.phone ILIKE $${n} OR b.name ILIKE $${n})`;
+  }
+  if (verified === "yes") where += ` AND COALESCE(b.verification_level,0) > 0`;
+  if (verified === "no") where += ` AND COALESCE(b.verification_level,0) = 0`;
+  const rows = await query(
+    `SELECT p.id, p.display_name, p.email, p.phone, p.account_type, p.role AS db_role,
+            p.status, p.province, p.district, p.suspended_reason, p.suspended_until, p.created_at,
+            b.name AS business_name, b.company, b.verification_level,
+            (SELECT COUNT(*) FROM user_violations v WHERE v.user_id = p.id) AS violation_count,
+            (SELECT s.id FROM verification_submissions s WHERE s.profile_id = p.id
+              AND s.status IN ('submitted','in_review') ORDER BY s.submitted_at DESC LIMIT 1) AS pending_submission_id,
+            (SELECT mp.name FROM memberships m JOIN membership_plans mp ON mp.id = m.plan_id
+              WHERE m.profile_id = p.id AND m.status IN ('active','grace')
+              ORDER BY m.expires_at DESC NULLS LAST LIMIT 1) AS membership_name
+     FROM profiles p
+     LEFT JOIN LATERAL (
+       SELECT name, company, verification_level FROM businesses
+        WHERE owner_id = p.id ORDER BY verification_level DESC, created_at LIMIT 1
+     ) b ON true
+     WHERE ${where}
+     ORDER BY p.created_at DESC LIMIT $1 OFFSET $2`,
+    params
+  );
+  res.json({ users: rows.map((r) => ({
+    id: r.id, displayName: r.display_name, email: r.email, phone: r.phone,
+    accountType: r.account_type, role: effectiveRole(String(r.db_role), r.email),
+    status: r.status, province: r.province, district: r.district,
+    suspendedReason: r.suspended_reason, suspendedUntil: r.suspended_until,
+    createdAt: r.created_at,
+    business: r.business_name ? { name: r.business_name, company: r.company, verificationLevel: Number(r.verification_level ?? 0) } : null,
+    membership: r.membership_name ?? null,
+    violationCount: Number(r.violation_count ?? 0),
+    pendingSubmissionId: r.pending_submission_id ?? null
+  })), page, limit });
+}));
+var blockSchema = z6.object({
+  type: z6.enum(["temporary", "permanent"]),
+  days: z6.number().int().min(1).max(365).optional(),
+  reason: z6.string().trim().min(5).max(500)
+}).strict().refine((v) => v.type !== "temporary" || (v.days ?? 0) >= 1, {
+  message: "Temporary block needs days (1-365)"
+});
+async function guardBlockTarget(req, id) {
+  const m = await loadMember(id);
+  if (m.id === req.user.profile.id) {
+    throw new ApiError(403, "self_action_blocked", "You cannot block your own account.");
+  }
+  if (m.email && config.adminEmails.has(String(m.email).trim().toLowerCase())) {
+    throw new ApiError(403, "admin_protected", "Admin accounts cannot be blocked.");
+  }
+  return m;
+}
+adminRouter.post("/users/:id/block", validateBody(blockSchema), asyncHandler(async (req, res) => {
+  const id = z6.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid user id.");
+  const m = await guardBlockTarget(req, id.data);
+  const until = req.body.type === "temporary"
+    ? new Date(Date.now() + req.body.days * 864e5).toISOString() : null;
+  await withTransaction(async (q) => {
+    await q(
+      `UPDATE profiles SET status='suspended', suspended_reason=$2, suspended_until=$3, updated_at=now() WHERE id=$1`,
+      [m.id, req.body.reason, until]
+    );
+    await recordViolation(q, m.id, req.body.type === "temporary" ? "block_temp" : "block_permanent",
+      req.body.reason, req.user.profile.id);
+    await audit(q, req.user.profile.id, "user.block", "profiles", m.id,
+      { type: req.body.type, days: req.body.days ?? null, until, reason: req.body.reason });
+  });
+  res.json({ user: { id: m.id, status: "suspended", suspendedUntil: until } });
+}));
+adminRouter.post("/users/:id/unblock", validateBody(reactivateSchema), asyncHandler(async (req, res) => {
+  const id = z6.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid user id.");
+  const m = await loadMember(id.data);
+  if (m.status !== "suspended") throw new ApiError(409, "not_suspended", "This account is not blocked.");
+  await withTransaction(async (q) => {
+    await q(
+      `UPDATE profiles SET status='active', suspended_reason=NULL, suspended_until=NULL, updated_at=now() WHERE id=$1`,
+      [m.id]
+    );
+    await recordViolation(q, m.id, "unblock", req.body.note ?? null, req.user.profile.id);
+    await audit(q, req.user.profile.id, "user.unblock", "profiles", m.id, { note: req.body.note ?? null });
+  });
+  res.json({ user: { id: m.id, status: "active" } });
+}));
+adminRouter.get("/users/:id/violations", asyncHandler(async (req, res) => {
+  const id = z6.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid user id.");
+  await loadMember(id.data);
+  const rows = await query(
+    `SELECT v.id, v.type, v.reason, v.created_at, a.display_name AS actor_name
+     FROM user_violations v LEFT JOIN profiles a ON a.id = v.actor_id
+     WHERE v.user_id = $1 ORDER BY v.created_at DESC LIMIT 100`,
+    [id.data]
+  );
+  res.json({ violations: rows.map((r) => ({
+    id: r.id, type: r.type, reason: r.reason, createdAt: r.created_at, actorName: r.actor_name
+  }))});
+}));
+var warningSchema = z6.object({
+  type: z6.enum(["warning", "manual_note"]).default("warning"),
+  reason: z6.string().trim().min(3).max(500)
+}).strict();
+adminRouter.post("/users/:id/violations", validateBody(warningSchema), asyncHandler(async (req, res) => {
+  const id = z6.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid user id.");
+  const m = await loadMember(id.data);
+  await withTransaction(async (q) => {
+    await recordViolation(q, m.id, req.body.type, req.body.reason, req.user.profile.id);
+    await audit(q, req.user.profile.id, "user.violation_add", "profiles", m.id, req.body);
+  });
+  res.status(201).json({ ok: true });
+}));
+var hideSchema = z6.object({ reason: z6.string().trim().min(3).max(500) }).strict();
+adminRouter.post("/posts/:id/hide", validateBody(hideSchema), asyncHandler(async (req, res) => {
+  const id = z6.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
+  const post = (await query("SELECT id, author_id FROM posts WHERE id = $1", [id.data]))[0];
+  if (!post) throw new ApiError(404, "not_found", "Post not found.");
+  await withTransaction(async (q) => {
+    await q("UPDATE posts SET hidden=true, hidden_reason=$2, hidden_by=$3, updated_at=now() WHERE id=$1",
+      [post.id, req.body.reason, req.user.profile.id]);
+    await recordViolation(q, post.author_id, "post_hidden", req.body.reason, req.user.profile.id);
+    await audit(q, req.user.profile.id, "post.hide", "posts", post.id, { reason: req.body.reason });
+  });
+  res.json({ ok: true });
+}));
+adminRouter.post("/comments/:id/hide", validateBody(hideSchema), asyncHandler(async (req, res) => {
+  const id = z6.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid comment id.");
+  const comment = (await query("SELECT id, author_id FROM comments WHERE id = $1", [id.data]))[0];
+  if (!comment) throw new ApiError(404, "not_found", "Comment not found.");
+  await withTransaction(async (q) => {
+    await q("UPDATE comments SET hidden=true, updated_at=now() WHERE id=$1", [comment.id]);
+    await recordViolation(q, comment.author_id, "comment_hidden", req.body.reason, req.user.profile.id);
+    await audit(q, req.user.profile.id, "comment.hide", "comments", comment.id, { reason: req.body.reason });
+  });
+  res.json({ ok: true });
+}));
+// Signed-in latest published fuel rate (feed board + alerts).
+var ratesRouter = Router7();
+ratesRouter.get("/latest", requireAuth, asyncHandler(async (_req, res) => {
+  const rows = await query(
+    `SELECT fr.*, p.display_name AS published_by_name FROM fuel_rates fr
+     LEFT JOIN profiles p ON p.id = fr.published_by
+     ORDER BY fr.effective_date DESC, fr.created_at DESC LIMIT 1`
+  );
+  res.json({ rate: mapRate(rows[0]) });
+}));
+
+
 var membershipsRouter = Router8();
 membershipsRouter.get("/me", notImplemented("My membership + plan details", "P2"));
 membershipsRouter.post("/", notImplemented("Start a membership purchase", "P2"));
@@ -1492,6 +1741,7 @@ function createApp() {
   v1.use("/businesses", businessesRouter);
   v1.use("/verifications", verificationsRouter); // uploadLimiter is POST-only inside the router
   v1.use("/admin", adminRouter);
+  v1.use("/rates", ratesRouter);
   v1.use("/posts", postsRouter);
   v1.use("/memberships", membershipsRouter);
   v1.use("/payments", paymentsRouter);
