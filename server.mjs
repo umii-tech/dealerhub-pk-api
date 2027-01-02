@@ -1355,7 +1355,8 @@ var verificationsRouter = Router6();
 verificationsRouter.get(
   "/pump-code",
   requireAuth,
-  requireEmailVerified,
+  // Code viewing is harmless for the signed-in station owner even before
+  // email verification; submitting the photo stays email-gated below.
   asyncHandler(async (req, res) => {
     const biz = await ownerBusiness(req.user.profile.id);
     if (!biz) throw new ApiError(400, "no_station", "Complete your station registration first, then get your pump code.");
