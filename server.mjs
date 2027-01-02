@@ -358,6 +358,11 @@ async function requireAuth(req, _res, next) {
     next(e);
   }
 }
+// Guest read-only: no Bearer -> req.user=null; Bearer present -> full requireAuth.
+async function optionalAuth(req, res, next) {
+  if (!/^Bearer\s+.+$/.test(req.headers.authorization ?? "")) { req.user = null; return next(); }
+  return requireAuth(req, res, next);
+}
 function envAdmin(email, emailVerified) {
   if (!email || !emailVerified) return false;
   return config.adminEmails.has(email.trim().toLowerCase());
@@ -701,11 +706,11 @@ var POST_SELECT = `
   WHERE p.hidden = false`;
 postsRouter.get(
   "/",
-  requireAuth,
+  optionalAuth,
   validateQuery(listQuerySchema),
   asyncHandler(async (req, res) => {
     const q = req.query;
-    const me = req.user.profile.id;
+    const me = req.user?.profile.id ?? null;
     const offset = (q.page - 1) * q.limit;
     const order = q.sort === "popular" ? "pinned DESC, like_count DESC, p.created_at DESC" : "pinned DESC, p.created_at DESC";
     const params = [me];
@@ -853,7 +858,7 @@ postsRouter.post(
 );
 postsRouter.get(
   "/:id/comments",
-  requireAuth,
+  optionalAuth,
   asyncHandler(async (req, res) => {
     const id = z3.string().uuid().safeParse(req.params.id);
     if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
@@ -1973,7 +1978,7 @@ adminRouter.post("/comments/:id/hide", validateBody(hideSchema), asyncHandler(as
 }));
 // Signed-in latest published fuel rate (feed board + alerts).
 var ratesRouter = Router7();
-ratesRouter.get("/latest", requireAuth, asyncHandler(async (_req, res) => {
+ratesRouter.get("/latest", optionalAuth, asyncHandler(async (_req, res) => {
   const rows = await query(
     `SELECT fr.*, p.display_name AS published_by_name FROM fuel_rates fr
      LEFT JOIN profiles p ON p.id = fr.published_by
