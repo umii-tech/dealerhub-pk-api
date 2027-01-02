@@ -638,6 +638,7 @@ import { z as z3 } from "zod";
 var listQuerySchema = z3.object({
   sort: z3.enum(["latest", "popular"]).default("latest"),
   category: z3.string().trim().max(40).optional(),
+  author: z3.string().trim().max(60).optional(),
   page: z3.coerce.number().int().min(1).default(1),
   limit: z3.coerce.number().int().min(1).max(50).default(20)
 }).strict();
@@ -665,6 +666,7 @@ function mapPost(row) {
     isAnnouncement: row.is_announcement,
     pinned: row.pinned,
     createdAt: row.created_at,
+    editedAt: row.edited_at ?? null,
     likeCount: Number(row.like_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
     likedByMe: row.liked_by_me === true,
@@ -680,7 +682,7 @@ function mapPost(row) {
   };
 }
 var POST_SELECT = `
-  SELECT p.id, p.text, p.category, p.is_announcement, p.pinned, p.created_at,
+  SELECT p.id, p.text, p.category, p.is_announcement, p.pinned, p.created_at, p.edited_at,
          a.id AS author_id, a.display_name, a.account_type, a.role AS author_role,
          b.name AS business_name, b.verification_level,
          (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id) AS like_count,
@@ -705,7 +707,11 @@ postsRouter.get(
     let where = "";
     if (q.category) {
       params.push(q.category);
-      where = ` AND p.category = $${++i}`;
+      where += ` AND p.category = $${++i}`;
+    }
+    if (q.author) {
+      params.push(q.author);
+      where += ` AND (p.author_id::text = $${++i} OR lower(a.username) = lower($${i}))`;
     }
     params.push(q.limit, offset);
     const rows = await query(
@@ -846,7 +852,7 @@ postsRouter.get(
     const id = z3.string().uuid().safeParse(req.params.id);
     if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
     const rows = await query(
-      `SELECT c.id, c.text, c.created_at, a.id AS author_id, a.display_name, b.name AS business_name,
+      `SELECT c.id, c.text, c.created_at, c.edited_at, a.id AS author_id, a.id AS "userId", a.display_name, b.name AS business_name,
               b.verification_level
        FROM comments c
        JOIN profiles a ON a.id = c.author_id AND a.status = 'active'
@@ -900,6 +906,244 @@ postsRouter.post(
     });
   })
 );
+
+
+// --- Social features (profiles, visits, inbox, edit/delete) ---
+import { Router as Router9 } from "express";
+import { z as z9 } from "zod";
+var profileRouter = Router9();
+var inboxRouter = Router9();
+async function publicProfile(idOrUsername) {
+  const rows = await query(
+    `SELECT p.id, p.display_name, p.username, p.bio, p.account_type, p.role, p.created_at,
+            p.avatar_url, (p.avatar_data IS NOT NULL) AS has_avatar, p.avatar_version,
+            (p.cover_data IS NOT NULL) AS has_cover, p.cover_version,
+            COALESCE((SELECT MAX(b.verification_level) FROM businesses b
+               JOIN business_members bm ON bm.business_id=b.id
+              WHERE bm.profile_id=p.id AND b.status='active'),0) AS verification_level,
+            (SELECT MAX(b.verified_at) FROM businesses b
+               JOIN business_members bm ON bm.business_id=b.id
+              WHERE bm.profile_id=p.id AND b.status='active') AS verified_at,
+            (SELECT COUNT(*) FROM posts po WHERE po.author_id=p.id AND po.hidden=false) AS post_count,
+            (SELECT COUNT(*) FROM profile_visits pv WHERE pv.profile_id=p.id) AS visitor_count,
+            biz.id AS biz_id, biz.name AS biz_name, biz.company AS biz_company,
+            biz.address AS biz_address, biz.province AS biz_province, biz.district AS biz_district
+       FROM profiles p
+       LEFT JOIN LATERAL (SELECT * FROM businesses WHERE owner_id=p.id AND status='active'
+                           ORDER BY verification_level DESC, created_at LIMIT 1) biz ON true
+      WHERE p.status='active' AND (p.id::text=$1 OR lower(p.username)=lower($1)) LIMIT 1`,
+    [idOrUsername]
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: r.id, displayName: r.display_name, username: r.username, bio: r.bio,
+    accountType: r.account_type, role: r.role, joinedAt: r.created_at,
+    verificationLevel: Number(r.verification_level ?? 0), verifiedAt: r.verified_at,
+    postCount: Number(r.post_count ?? 0), visitorCount: Number(r.visitor_count ?? 0),
+    hasAvatar: r.has_avatar === true, hasCover: r.has_cover === true,
+    avatarVersion: Number(r.avatar_version ?? 0), coverVersion: Number(r.cover_version ?? 0),
+    externalAvatarUrl: r.avatar_url ?? null,
+    business: r.biz_id ? { id: r.biz_id, name: r.biz_name, company: r.biz_company, address: r.biz_address, province: r.biz_province, district: r.biz_district } : null
+  };
+}
+profileRouter.get("/me", requireAuth, asyncHandler(async (req, res) => {
+  const profile = await publicProfile(req.user.profile.id);
+  if (!profile) throw new ApiError(404, "not_found", "Profile not found.");
+  res.json({ profile });
+}));
+profileRouter.patch("/me", requireAuth, asyncHandler(async (req, res) => {
+  const body = z9.object({
+    username: z9.string().trim().toLowerCase().regex(/^[a-z0-9_]{3,20}$/).optional(),
+    bio: z9.string().trim().max(280).optional()
+  }).strict().safeParse(req.body);
+  if (!body.success) throw new ApiError(400, "validation_error", "Use 3-20 letters, numbers or underscores for username, and a bio of 280 characters or fewer.");
+  try {
+    await query(
+      `UPDATE profiles SET username=COALESCE($1,username), bio=COALESCE($2,bio), updated_at=now() WHERE id=$3`,
+      [body.data.username ?? null, body.data.bio ?? null, req.user.profile.id]
+    );
+  } catch (e) {
+    if (e && e.code === "23505") throw new ApiError(409, "username_taken", "That username is already taken. Choose another.");
+    throw e;
+  }
+  res.json({ profile: await publicProfile(req.user.profile.id) });
+}));
+profileRouter.put("/me/picture/:kind", requireAuth, asyncHandler(async (req, res) => {
+  const kind = req.params.kind;
+  if (kind !== "avatar" && kind !== "cover") throw new ApiError(400, "validation_error", "Invalid picture kind.");
+  const body = z9.object({ data: z9.string().min(100), mime: z9.enum(["image/jpeg", "image/png", "image/webp"]) }).strict().safeParse(req.body);
+  if (!body.success) throw new ApiError(400, "validation_error", "Choose a JPG, PNG or WebP image.");
+  const bytes = Buffer.from(body.data.data, "base64");
+  if (bytes.length < 100 || bytes.length > 1024 * 1024) throw new ApiError(400, "validation_error", "Image must be under 1 MB after resizing.");
+  const col = kind === "avatar" ? "avatar" : "cover";
+  const row = (await query(
+    `UPDATE profiles SET ${col}_data=$1, ${col}_mime=$2, ${col}_version=${col}_version+1, updated_at=now()
+      WHERE id=$3 RETURNING ${col}_version AS version`,
+    [body.data.data, body.data.mime, req.user.profile.id]
+  ))[0];
+  res.json({ version: Number(row.version) });
+}));
+profileRouter.get("/me/visitors", requireAuth, asyncHandler(async (req, res) => {
+  const rows = await query(
+    `SELECT v.id, v.display_name, v.username, v.account_type, v.created_at AS joined_at,
+            (v.avatar_data IS NOT NULL) AS has_avatar, v.avatar_version, pv.visited_at,
+            COALESCE((SELECT MAX(b.verification_level) FROM businesses b
+               JOIN business_members bm ON bm.business_id=b.id
+              WHERE bm.profile_id=v.id AND b.status='active'),0) AS verification_level
+       FROM profile_visits pv JOIN profiles v ON v.id=pv.visitor_id AND v.status='active'
+      WHERE pv.profile_id=$1 ORDER BY pv.visited_at DESC LIMIT 50`,
+    [req.user.profile.id]
+  );
+  res.json({
+    count: rows.length,
+    visitors: rows.map((r) => ({
+      id: r.id, displayName: r.display_name, username: r.username, accountType: r.account_type,
+      verificationLevel: Number(r.verification_level ?? 0), hasAvatar: r.has_avatar === true,
+      avatarVersion: Number(r.avatar_version ?? 0), visitedAt: r.visited_at, joinedAt: r.joined_at
+    }))
+  });
+}));
+profileRouter.get("/:id/picture/:kind", asyncHandler(async (req, res) => {
+  const kind = req.params.kind;
+  if (kind !== "avatar" && kind !== "cover") throw new ApiError(404, "not_found", "Picture not found.");
+  const col = kind === "avatar" ? "avatar" : "cover";
+  const row = (await query(
+    `SELECT ${col}_data AS data, ${col}_mime AS mime FROM profiles
+      WHERE status='active' AND (id::text=$1 OR lower(username)=lower($1)) LIMIT 1`,
+    [req.params.id]
+  ))[0];
+  if (!row?.data) throw new ApiError(404, "not_found", "Picture not found.");
+  res.setHeader("Content-Type", row.mime || "image/jpeg");
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.send(Buffer.from(row.data, "base64"));
+}));
+profileRouter.get("/:id", requireAuth, asyncHandler(async (req, res) => {
+  const profile = await publicProfile(req.params.id);
+  if (!profile) throw new ApiError(404, "not_found", "Dealer not found.");
+  res.json({ profile, isSelf: profile.id === req.user.profile.id });
+}));
+profileRouter.post("/:id/visit", requireAuth, asyncHandler(async (req, res) => {
+  const profile = await publicProfile(req.params.id);
+  if (!profile) throw new ApiError(404, "not_found", "Dealer not found.");
+  if (profile.id !== req.user.profile.id) {
+    await query(
+      `INSERT INTO profile_visits (profile_id, visitor_id) VALUES ($1,$2)
+       ON CONFLICT (profile_id, visitor_id) DO UPDATE SET visited_at=now()`,
+      [profile.id, req.user.profile.id]
+    );
+  }
+  res.json({ ok: true });
+}));
+function mapMessage(r, me) {
+  return { id: Number(r.id), senderId: r.sender_id, receiverId: r.receiver_id, body: r.body, createdAt: r.created_at, readAt: r.read_at, mine: r.sender_id === me };
+}
+inboxRouter.get("/unread-count", requireAuth, asyncHandler(async (req, res) => {
+  const r = await query("SELECT COUNT(*) AS c FROM messages WHERE receiver_id=$1 AND read_at IS NULL", [req.user.profile.id]);
+  res.json({ count: Number(r[0]?.c ?? 0) });
+}));
+inboxRouter.get("/conversations", requireAuth, asyncHandler(async (req, res) => {
+  const me = req.user.profile.id;
+  const rows = await query(
+    `SELECT peer_id, MAX(created_at) AS last_at,
+            COUNT(*) FILTER (WHERE receiver_id=$1 AND read_at IS NULL) AS unread
+       FROM (SELECT CASE WHEN sender_id=$1 THEN receiver_id ELSE sender_id END AS peer_id, * FROM messages
+              WHERE sender_id=$1 OR receiver_id=$1) m
+      GROUP BY peer_id ORDER BY last_at DESC LIMIT 50`,
+    [me]
+  );
+  const conversations = [];
+  for (const r of rows) {
+    const peer = await publicProfile(r.peer_id);
+    if (!peer) continue;
+    const last = (await query(
+      `SELECT * FROM messages WHERE (sender_id=$1 AND receiver_id=$2) OR (sender_id=$2 AND receiver_id=$1)
+        ORDER BY created_at DESC LIMIT 1`, [me, r.peer_id]))[0];
+    conversations.push({ peer, lastMessage: last ? mapMessage(last, me) : null, unread: Number(r.unread ?? 0), lastAt: r.last_at });
+  }
+  res.json({ conversations });
+}));
+async function peerOr404(peerId) {
+  const peer = await publicProfile(peerId);
+  if (!peer) throw new ApiError(404, "not_found", "Dealer not found.");
+  return peer;
+}
+inboxRouter.get("/conversations/:peerId/messages", requireAuth, asyncHandler(async (req, res) => {
+  const peer = await peerOr404(req.params.peerId);
+  const me = req.user.profile.id;
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+  const rows = await query(
+    `SELECT * FROM (SELECT * FROM messages
+       WHERE (sender_id=$1 AND receiver_id=$2) OR (sender_id=$2 AND receiver_id=$1)
+       ORDER BY created_at DESC LIMIT $3) t ORDER BY created_at ASC`,
+    [me, peer.id, limit]
+  );
+  res.json({ messages: rows.map((r) => mapMessage(r, me)), peer });
+}));
+inboxRouter.post("/conversations/:peerId/read", requireAuth, asyncHandler(async (req, res) => {
+  const peer = await peerOr404(req.params.peerId);
+  await query("UPDATE messages SET read_at=now() WHERE receiver_id=$1 AND sender_id=$2 AND read_at IS NULL", [req.user.profile.id, peer.id]);
+  res.json({ ok: true });
+}));
+inboxRouter.post("/conversations/:peerId/messages", requireAuth, asyncHandler(async (req, res) => {
+  const peer = await peerOr404(req.params.peerId);
+  const me = req.user.profile.id;
+  if (peer.id === me) throw new ApiError(400, "validation_error", "You cannot message yourself.");
+  const body = z9.object({ text: z9.string().trim().min(1).max(2000) }).strict().safeParse(req.body);
+  if (!body.success) throw new ApiError(400, "validation_error", "Message must be 1-2000 characters.");
+  const [myLvl, peerLvl] = await Promise.all([authorVerificationLevel(me), authorVerificationLevel(peer.id)]);
+  if (myLvl < 1 || peerLvl < 1) {
+    throw new ApiError(403, "verification_required", "Only verified dealers can message each other. Complete station verification first.");
+  }
+  const row = (await query(
+    "INSERT INTO messages (sender_id, receiver_id, body) VALUES ($1,$2,$3) RETURNING *",
+    [me, peer.id, body.data.text]
+  ))[0];
+  res.status(201).json({ message: mapMessage(row, me) });
+}));
+// Post/comment edit + delete (own only)
+postsRouter.patch("/:id", requireAuth, asyncHandler(async (req, res) => {
+  const id = z9.string().uuid().safeParse(req.params.id);
+  const body = z9.object({ text: z9.string().trim().min(1).max(800), category: z9.enum(["general","rate","problem","marketplace","jobs","cng"]).optional() }).strict().safeParse(req.body);
+  if (!id.success || !body.success) throw new ApiError(400, "validation_error", "Invalid post edit.");
+  const row = (await query(
+    `UPDATE posts SET text=$1, category=COALESCE($2,category), edited_at=now(), updated_at=now()
+      WHERE id=$3 AND author_id=$4 AND hidden=false RETURNING id, text, category, edited_at`,
+    [body.data.text, body.data.category ?? null, id.data, req.user.profile.id]
+  ))[0];
+  if (!row) throw new ApiError(404, "not_found", "Post not found or not yours.");
+  res.json({ post: { id: row.id, text: row.text, category: row.category, editedAt: row.edited_at } });
+}));
+postsRouter.delete("/:id", requireAuth, asyncHandler(async (req, res) => {
+  const id = z9.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
+  const row = (await query(
+    "DELETE FROM posts WHERE id=$1 AND author_id=$2 RETURNING id",
+    [id.data, req.user.profile.id]
+  ))[0];
+  if (!row) throw new ApiError(404, "not_found", "Post not found or not yours.");
+  res.json({ ok: true });
+}));
+postsRouter.patch("/:id/comments/:commentId", requireAuth, asyncHandler(async (req, res) => {
+  const body = z9.object({ text: z9.string().trim().min(1).max(500) }).strict().safeParse(req.body);
+  if (!body.success) throw new ApiError(400, "validation_error", "Invalid comment edit.");
+  const row = (await query(
+    `UPDATE comments SET text=$1, edited_at=now(), updated_at=now()
+      WHERE id=$2 AND post_id=$3 AND author_id=$4 AND hidden=false RETURNING id, text, edited_at`,
+    [body.data.text, req.params.commentId, req.params.id, req.user.profile.id]
+  ))[0];
+  if (!row) throw new ApiError(404, "not_found", "Comment not found or not yours.");
+  res.json({ comment: { id: row.id, text: row.text, editedAt: row.edited_at } });
+}));
+postsRouter.delete("/:id/comments/:commentId", requireAuth, asyncHandler(async (req, res) => {
+  const row = (await query(
+    "DELETE FROM comments WHERE id=$1 AND post_id=$2 AND author_id=$3 RETURNING id",
+    [req.params.commentId, req.params.id, req.user.profile.id]
+  ))[0];
+  if (!row) throw new ApiError(404, "not_found", "Comment not found or not yours.");
+  res.json({ ok: true });
+}));
+
 
 // backend/src/routes/v1/businesses.ts
 import { Router as Router5 } from "express";
@@ -1781,11 +2025,12 @@ function createApp() {
     cors({
       origin: true,
       // already gated by the 403 guard above
-      methods: ["GET", "POST", "PATCH", "DELETE"],
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
       maxAge: 86400
     })
   );
   app2.use("/api/v1/verifications", express.json({ limit: "12mb" }));
+  app2.use("/api/v1/profile", express.json({ limit: "2mb" }));
   app2.use(express.json({ limit: "1mb" }));
   app2.use("/", healthRouter);
   app2.use("/api/v1", apiLimiter);
@@ -1798,6 +2043,8 @@ function createApp() {
   v1.use("/admin", adminRouter);
   v1.use("/rates", ratesRouter);
   v1.use("/posts", postsRouter);
+  v1.use("/profile", profileRouter);
+  v1.use("/inbox", inboxRouter);
   v1.use("/memberships", membershipsRouter);
   v1.use("/payments", paymentsRouter);
   v1.use("/alerts", alertsRouter);
