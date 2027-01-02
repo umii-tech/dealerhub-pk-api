@@ -139,6 +139,7 @@ async function verifyIdToken(token) {
         uid: d.uid,
         email: d.email ?? null,
         emailVerified: d.email_verified === true,
+        signInProvider: d.firebase?.sign_in_provider ?? null,
         name: d.name ?? null,
         picture: d.picture ?? null
       };
@@ -153,6 +154,7 @@ async function verifyIdToken(token) {
       uid: String(claims.user_id ?? claims.sub ?? ""),
       email: typeof claims.email === "string" ? claims.email : null,
       emailVerified: claims.email_verified === true,
+      signInProvider: claims.firebase?.sign_in_provider ?? null,
       name: typeof claims.name === "string" ? claims.name : null,
       picture: typeof claims.picture === "string" ? claims.picture : null
     };
@@ -366,6 +368,15 @@ async function optionalAuth(req, res, next) {
 function envAdmin(email, emailVerified) {
   if (!email || !emailVerified) return false;
   return config.adminEmails.has(email.trim().toLowerCase());
+}
+// Email/password accounts must click the Firebase verification link before
+// CNIC submission or community writes. Google accounts arrive verified;
+// admins/founding owner are never blocked by this gate. Station
+// registration/profile save stays allowed so onboarding can continue.
+function requireEmailVerified(req, _res, next) {
+  if (!req.user) return next(new ApiError(401, "missing_token", "Authentication required."));
+  if (req.user.emailVerified || req.user.signInProvider === "google.com" || req.user.profile?.role === "admin") return next();
+  return next(new ApiError(403, "email_verification_required", "Verify your email first. Open the verification link sent to your inbox (check spam too), then tap I have verified, refresh."));
 }
 function requireRole(...allowed) {
   return (req, _res, next) => {
@@ -735,6 +746,7 @@ postsRouter.get(
 postsRouter.post(
   "/",
   requireAuth,
+  requireEmailVerified,
   validateBody(createSchema),
   asyncHandler(async (req, res) => {
     const me = req.user.profile;
@@ -882,6 +894,7 @@ postsRouter.get(
 postsRouter.post(
   "/:id/comments",
   requireAuth,
+  requireEmailVerified,
   validateBody(commentSchema),
   asyncHandler(async (req, res) => {
     const id = z3.string().uuid().safeParse(req.params.id);
@@ -1096,7 +1109,7 @@ inboxRouter.post("/conversations/:peerId/read", requireAuth, asyncHandler(async 
   await query("UPDATE messages SET read_at=now() WHERE receiver_id=$1 AND sender_id=$2 AND read_at IS NULL", [req.user.profile.id, peer.id]);
   res.json({ ok: true });
 }));
-inboxRouter.post("/conversations/:peerId/messages", requireAuth, asyncHandler(async (req, res) => {
+inboxRouter.post("/conversations/:peerId/messages", requireAuth, requireEmailVerified, asyncHandler(async (req, res) => {
   const peer = await peerOr404(req.params.peerId);
   const me = req.user.profile.id;
   if (peer.id === me) throw new ApiError(400, "validation_error", "You cannot message yourself.");
@@ -1271,7 +1284,7 @@ businessesRouter.get(
 // backend/src/routes/v1/verifications.ts
 import { Router as Router6 } from "express";
 import { z as z5 } from "zod";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 var CNIC_RE = /^\d{5}-?\d{7}-?\d$/;
 var CNIC_SALT = "DH-PK-CNIC-SALT-2026";
 var MAX_DOC_BYTES = 2 * 1024 * 1024;
@@ -1294,12 +1307,30 @@ var imageDocSchema = z5.object({
   data: z5.string().min(16).max(3e6, "Image too large (max 2 MB after base64 encoding)"),
   mime: z5.enum(["image/jpeg", "image/png", "image/webp"])
 }).strict();
-var submitSchema = z5.object({
-  cnicNumber: z5.string().trim().regex(CNIC_RE, "CNIC format ghalat hai \u2014 00000-0000000-0 (13 digits)"),
-  cnicFront: imageDocSchema,
-  cnicBack: imageDocSchema,
-  stationProof: imageDocSchema.optional()
-}).strict();
+var submitSchema = z5.union([
+  z5.object({
+    method: z5.literal("pump_photo"),
+    code: z5.string().trim().regex(/^DH-[A-Z2-9]{6}$/, "Enter the DH code shown on your Verify screen."),
+    pumpPhoto: imageDocSchema
+  }).strict(),
+  z5.object({
+    method: z5.literal("cnic").optional(),
+    cnicNumber: z5.string().trim().regex(CNIC_RE, "CNIC format ghalat hai \u2014 00000-0000000-0 (13 digits)"),
+    cnicFront: imageDocSchema,
+    cnicBack: imageDocSchema,
+    stationProof: imageDocSchema.optional()
+  }).strict()
+]);
+var PUMP_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+function generatePumpCode() {
+  const bytes = randomBytes(6);
+  return "DH-" + [...bytes].map((b) => PUMP_CODE_ALPHABET[b % PUMP_CODE_ALPHABET.length]).join("");
+}
+async function ownerBusiness(profileId) {
+  return (await query(
+    `SELECT id, name, company, province, district FROM businesses
+     WHERE owner_id = $1 AND status = 'active' ORDER BY created_at LIMIT 1`, [profileId]))[0];
+}
 var queueQuerySchema = z5.object({
   scope: z5.enum(["open", "decided"]).default("open")
 }).strict();
@@ -1322,13 +1353,45 @@ function decodeDoc(label, doc) {
 }
 var verificationsRouter = Router6();
 verificationsRouter.get(
+  "/pump-code",
+  requireAuth,
+  requireEmailVerified,
+  asyncHandler(async (req, res) => {
+    const biz = await ownerBusiness(req.user.profile.id);
+    if (!biz) throw new ApiError(400, "no_station", "Complete your station registration first, then get your pump code.");
+    const existing = (await query(
+      `SELECT code, expires_at FROM pump_verification_codes
+       WHERE profile_id=$1 AND business_id=$2 AND used_at IS NULL AND expires_at > now()
+       ORDER BY created_at DESC LIMIT 1`, [req.user.profile.id, biz.id]))[0];
+    if (existing) return res.json({ code: existing.code, expiresAt: existing.expires_at, stationName: biz.name });
+    await query(`UPDATE pump_verification_codes SET used_at=now()
+      WHERE profile_id=$1 AND business_id=$2 AND used_at IS NULL`, [req.user.profile.id, biz.id]);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const code = generatePumpCode();
+      try {
+        const row = (await query(
+          `INSERT INTO pump_verification_codes (profile_id, business_id, code, expires_at)
+           VALUES ($1,$2,$3, now() + interval '7 days') RETURNING code, expires_at`,
+          [req.user.profile.id, biz.id, code]))[0];
+        await query(`INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+          VALUES ($1,'verification.pump_code_issued','businesses',$2,$3)`,
+          [req.user.profile.id, biz.id, { code, expiresAt: row.expires_at }]);
+        return res.json({ code: row.code, expiresAt: row.expires_at, stationName: biz.name });
+      } catch (e) {
+        if (e?.code !== "23505") throw e; // unique collision: regenerate
+      }
+    }
+    throw new ApiError(503, "code_unavailable", "Could not generate a unique code. Please try again.");
+  })
+);
+verificationsRouter.get(
   "/submissions/me",
   requireAuth,
   asyncHandler(async (req, res) => {
     const me = req.user.profile.id;
     const sub = (await query(
       `SELECT s.id, s.level, s.status, s.reject_reason, s.submitted_at, s.reviewed_at,
-                s.station_name, s.station_district, s.cnic_number
+                s.station_name, s.station_district, s.cnic_number, s.method, s.code
          FROM verification_submissions s
          WHERE s.profile_id = $1 ORDER BY s.submitted_at DESC LIMIT 1`,
       [me]
@@ -1348,6 +1411,8 @@ verificationsRouter.get(
         id: sub.id,
         level: sub.level,
         status: sub.status,
+        method: sub.method ?? "cnic",
+        code: sub.code ?? null,
         cnicMasked: sub.cnic_number ? maskCnic(String(sub.cnic_number)) : null,
         rejectReason: sub.reject_reason,
         submittedAt: sub.submitted_at,
@@ -1369,10 +1434,47 @@ verificationsRouter.get(
 verificationsRouter.post(
   "/submissions",
   requireAuth,
+  requireEmailVerified,
   uploadLimiter,
   validateBody(submitSchema),
   asyncHandler(async (req, res) => {
     const me = req.user.profile;
+    if (req.body.method === "pump_photo") {
+      const activePump = await query(
+        `SELECT id FROM verification_submissions
+         WHERE profile_id = $1 AND status IN ('draft','submitted','in_review') LIMIT 1`, [me.id]);
+      if (activePump.length) throw new ApiError(409, "already_pending", "Your verification is already pending. Please wait for the admin decision.");
+      const biz = await ownerBusiness(me.id);
+      if (!biz) throw new ApiError(400, "no_station", "Complete your station registration first, then submit verification.");
+      const codeRow = (await query(
+        `SELECT id, code, expires_at FROM pump_verification_codes
+         WHERE profile_id=$1 AND business_id=$2 AND code=$3 AND used_at IS NULL AND expires_at > now() LIMIT 1`,
+        [me.id, biz.id, req.body.code]))[0];
+      if (!codeRow) throw new ApiError(400, "pump_code_invalid", "This pump code is wrong or expired. Open Verify to get your current code and take a new photo.");
+      const photo = decodeDoc("Pump photo", req.body.pumpPhoto);
+      const subId = await withTransaction(async (q) => {
+        const rows = await q(
+          `INSERT INTO verification_submissions
+             (profile_id, business_id, level, status, station_name, station_company,
+              station_province, station_district, method, code, code_expires_at, submitted_at, updated_at)
+           VALUES ($1,$2,1,'submitted',$3,$4,$5,$6,'pump_photo',$7,$8,now(),now()) RETURNING id`,
+          [me.id, biz.id, biz.name, biz.company, biz.province, biz.district, codeRow.code, codeRow.expires_at]);
+        const sid = rows[0].id;
+        await q(`INSERT INTO verification_documents
+            (submission_id, doc_type, storage_ref, data, mime_type, size_bytes, content_sha256)
+           VALUES ($1,'station_photo',$2,$3,$4,$5,$6)`,
+          [sid, `inline:${sid}:station_photo`, photo.buf, photo.mime, photo.size, photo.sha]);
+        await q(`UPDATE pump_verification_codes SET used_at=now() WHERE id=$1`, [codeRow.id]);
+        await q(`INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
+           VALUES ($1,'verification.submit','verification_submissions',$2,$3)`,
+          [me.id, sid, { level: 1, method: "pump_photo", code: codeRow.code, docs: [photo.mime] }]);
+        return sid;
+      });
+      return res.status(201).json({
+        submission: { id: subId, status: "submitted", method: "pump_photo", code: codeRow.code },
+        message: "Pump photo submitted. The admin will review it and your status will update here."
+      });
+    }
     const cnic = normalizeCnic(req.body.cnicNumber);
     const hash = cnicHash(cnic);
     const active = await query(
@@ -1404,8 +1506,8 @@ verificationsRouter.post(
       const rows = await q(
         `INSERT INTO verification_submissions
            (profile_id, business_id, level, status, station_name, station_company,
-            station_province, station_district, cnic_number, cnic_sha256, submitted_at, updated_at)
-         VALUES ($1,$2,1,'submitted',$3,$4,$5,$6,$7,$8,now(),now())
+            station_province, station_district, cnic_number, cnic_sha256, method, submitted_at, updated_at)
+         VALUES ($1,$2,1,'submitted',$3,$4,$5,$6,$7,$8,'cnic',now(),now())
          RETURNING id`,
         [me.id, biz.id, biz.name, biz.company, biz.province, biz.district, cnic, hash]
       );
@@ -1424,7 +1526,7 @@ verificationsRouter.post(
     await query(
       `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
        VALUES ($1,'verification.submit','verification_submissions',$2,$3)`,
-      [me.id, subId, { level: 1, docs: [front.mime, back.mime, ...proof ? [proof.mime] : []], cnicDuplicate: dup.length > 0 }]
+      [me.id, subId, { level: 1, method: "cnic", docs: [front.mime, back.mime, ...proof ? [proof.mime] : []], cnicDuplicate: dup.length > 0 }]
     );
     res.status(201).json({
       submission: { id: subId, status: "submitted", cnicMasked: maskCnic(cnic) },
@@ -1434,7 +1536,7 @@ verificationsRouter.post(
 );
 var QUEUE_SELECT = `
   SELECT s.id, s.level, s.status, s.submitted_at, s.station_name, s.station_company,
-         s.station_province, s.station_district, s.cnic_number, s.reject_reason,
+         s.station_province, s.station_district, s.cnic_number, s.reject_reason, s.method, s.code,
          p.id AS profile_id, p.display_name, p.email, p.phone, p.account_type,
          b.verification_level AS current_level,
          (s.cnic_number IS NOT NULL AND EXISTS (
@@ -1463,6 +1565,8 @@ function mapQueueRow(r) {
       province: r.station_province,
       district: r.station_district
     },
+    method: r.method ?? "cnic",
+    code: r.code ?? null,
     cnicNumber: r.cnic_number,
     // full CNIC — admin-only endpoint
     rejectReason: r.reject_reason,
@@ -1536,7 +1640,7 @@ verificationsRouter.get(
 );
 async function loadSubmissionForReview(id) {
   const sub = (await query(
-    `SELECT s.id, s.status, s.profile_id, s.business_id, s.level, s.cnic_number
+    `SELECT s.id, s.status, s.profile_id, s.business_id, s.level, s.cnic_number, s.method, s.code
        FROM verification_submissions s WHERE s.id = $1 LIMIT 1`,
     [id]
   ))[0];
@@ -1576,7 +1680,7 @@ verificationsRouter.post(
       await q(
         `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
          VALUES ($1,'verification.approve','verification_submissions',$2,$3)`,
-        [req.user.profile.id, sub.id, { level: 1, note: req.body.note ?? null, memberProfileId: sub.profile_id }]
+        [req.user.profile.id, sub.id, { level: 1, method: sub.method ?? "cnic", code: sub.code ?? null, note: req.body.note ?? null, memberProfileId: sub.profile_id }]
       );
     });
     res.json({
@@ -1605,8 +1709,11 @@ verificationsRouter.post(
       await q(
         `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details)
          VALUES ($1,'verification.reject','verification_submissions',$2,$3)`,
-        [req.user.profile.id, sub.id, { reason: req.body.reason, memberProfileId: sub.profile_id }]
+        [req.user.profile.id, sub.id, { reason: req.body.reason, method: sub.method ?? "cnic", code: sub.code ?? null, memberProfileId: sub.profile_id }]
       );
+      // Rotate pump code after reject: old paper code can never be reused.
+      await q(`UPDATE pump_verification_codes SET used_at=now(), expires_at=now()
+        WHERE profile_id=$1 AND business_id=$2 AND used_at IS NULL`, [sub.profile_id, sub.business_id]);
       await q(
         `INSERT INTO user_violations (user_id, type, reason, actor_id) VALUES ($1,'verification_rejected',$2,$3)`,
         [sub.profile_id, req.body.reason, req.user.profile.id]

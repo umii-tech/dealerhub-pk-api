@@ -53,8 +53,28 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages (sender_id, receiver_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS messages_receiver_unread_idx ON messages (receiver_id, read_at);
+`,
+  "0014_pump_photo_verification.sql": `
+-- Pump-photo verification (Umar 2027-01-02): paper code at pump signboard,
+-- CNIC optional alternative. Codes unique, expiring, rotate after reject.
+ALTER TABLE verification_submissions ADD COLUMN IF NOT EXISTS method TEXT NOT NULL DEFAULT 'cnic';
+ALTER TABLE verification_submissions DROP CONSTRAINT IF EXISTS verification_submissions_method_check;
+ALTER TABLE verification_submissions ADD CONSTRAINT verification_submissions_method_check
+  CHECK (method IN ('cnic','pump_photo'));
+CREATE TABLE IF NOT EXISTS pump_verification_codes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  business_id UUID NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  code TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pump_codes_one_active_idx
+  ON pump_verification_codes (profile_id, business_id) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS pump_codes_lookup_idx
+  ON pump_verification_codes (code, expires_at) WHERE used_at IS NULL;
 `
-
 };
 
 export async function runMigrations(connectionString, log = console.log) {
