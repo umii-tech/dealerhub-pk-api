@@ -784,11 +784,16 @@ postsRouter.post(
          ON CONFLICT DO NOTHING RETURNING 1
        )
        SELECT EXISTS (SELECT 1 FROM post) AS post_exists,
-              EXISTS (SELECT 1 FROM inserted) AS liked`,
+              EXISTS (SELECT 1 FROM inserted) AS liked,
+              EXISTS (SELECT 1 FROM deleted) AS unliked,
+              (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = $1) AS like_count`,
       [id.data, me]
     );
     if (!rows[0]?.post_exists) throw new ApiError(404, "not_found", "Post not found.");
-    res.json({ liked: rows[0].liked === true });
+    // like_count is read from the pre-toggle snapshot: adjust by the toggle delta.
+    const liked = rows[0].liked === true;
+    const likeCount = Math.max(0, Number(rows[0].like_count ?? 0) + (liked ? 1 : rows[0].unliked ? -1 : 0));
+    res.json({ liked, likeCount });
   })
 );
 postsRouter.get(
@@ -811,7 +816,7 @@ postsRouter.get(
        ORDER BY c.created_at ASC LIMIT 100`,
       [id.data]
     );
-    res.json({ comments: rows });
+    res.json({ comments: rows.map((r) => ({ ...r, verification_level: Number(r.verification_level ?? 0) })) });
   })
 );
 postsRouter.post(
@@ -822,8 +827,10 @@ postsRouter.post(
     const id = z3.string().uuid().safeParse(req.params.id);
     if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
     const me = req.user.profile;
-    const [lvl, exists] = await Promise.all([
+    const [lvl, bizRow, exists] = await Promise.all([
       authorVerificationLevel(me.id),
+      query(`SELECT name FROM businesses WHERE owner_id = $1 AND status = 'active'
+              ORDER BY verification_level DESC, created_at LIMIT 1`, [me.id]),
       query("SELECT id FROM posts WHERE id = $1 AND hidden = false", [id.data])
     ]);
     if (lvl < 1) {
@@ -844,8 +851,8 @@ postsRouter.post(
         created_at: row.created_at,
         author_id: me.id,
         display_name: me.display_name,
-        business_name: null,
-        verification_level: lvl
+        business_name: bizRow[0]?.name ?? null,
+        verification_level: Number(lvl ?? 0)
       }
     });
   })
@@ -1480,7 +1487,10 @@ var rateSchema = z6.object({
 adminRouter.get("/stats", asyncHandler(async (_req, res) => {
   const rows = await query(
     `SELECT
-       (SELECT COUNT(*) FROM profiles WHERE status <> 'deletion_requested') AS users,
+       (SELECT COUNT(*) FROM profiles WHERE status <> 'deletion_requested') AS total_users,
+       (SELECT COUNT(*) FROM profiles WHERE status <> 'deletion_requested' AND (
+          email ~* '^(qa|test)[-_.]' OR email ILIKE '%@dealerhub.pk'
+          OR display_name ~* '\\m(qa|test)\\M')) AS test_users,
        (SELECT COUNT(DISTINCT owner_id) FROM businesses WHERE verification_level > 0 AND status='active') AS verified,
        (SELECT COUNT(*) FROM verification_submissions WHERE status IN ('submitted','in_review')) AS pending,
        (SELECT COUNT(*) FROM posts WHERE hidden = false) AS posts,
@@ -1488,7 +1498,9 @@ adminRouter.get("/stats", asyncHandler(async (_req, res) => {
   );
   const r = rows[0];
   res.json({ stats: {
-    users: Number(r.users), verified: Number(r.verified), pending: Number(r.pending),
+    users: Number(r.total_users) - Number(r.test_users),
+    totalUsers: Number(r.total_users), testUsers: Number(r.test_users),
+    verified: Number(r.verified), pending: Number(r.pending),
     posts: Number(r.posts), blocked: Number(r.blocked)
   }});
 }));
