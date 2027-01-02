@@ -668,6 +668,7 @@ function mapPost(row) {
     likeCount: Number(row.like_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
     likedByMe: row.liked_by_me === true,
+    bookmarkedByMe: row.bookmarked_by_me === true,
     author: {
       id: row.author_id,
       displayName: row.display_name,
@@ -684,7 +685,8 @@ var POST_SELECT = `
          b.name AS business_name, b.verification_level,
          (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id) AS like_count,
          (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id AND c.hidden = false) AS comment_count,
-         EXISTS (SELECT 1 FROM post_reactions r WHERE r.post_id = p.id AND r.profile_id = $1) AS liked_by_me
+         EXISTS (SELECT 1 FROM post_reactions r WHERE r.post_id = p.id AND r.profile_id = $1) AS liked_by_me,
+         EXISTS (SELECT 1 FROM bookmarks bk WHERE bk.post_id = p.id AND bk.profile_id = $1) AS bookmarked_by_me
   FROM posts p
   JOIN profiles a ON a.id = p.author_id AND a.status = 'active'
   LEFT JOIN businesses b ON b.id = p.business_id
@@ -753,6 +755,7 @@ postsRouter.post(
       likeCount: 0,
       commentCount: 0,
       likedByMe: false,
+      bookmarkedByMe: false,
       author: {
         id: me.id,
         displayName: me.display_name,
@@ -794,6 +797,46 @@ postsRouter.post(
     const liked = rows[0].liked === true;
     const likeCount = Math.max(0, Number(rows[0].like_count ?? 0) + (liked ? 1 : rows[0].unliked ? -1 : 0));
     res.json({ liked, likeCount });
+  })
+);
+postsRouter.get(
+  "/saved",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const me = req.user.profile.id;
+    const rows = await query(
+      `${POST_SELECT} AND EXISTS (SELECT 1 FROM bookmarks bk WHERE bk.post_id = p.id AND bk.profile_id = $1)
+       ORDER BY p.created_at DESC LIMIT 50`,
+      [me]
+    );
+    res.json({ posts: rows.map(mapPost) });
+  })
+);
+postsRouter.post(
+  "/:id/bookmark",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const id = z3.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw new ApiError(400, "validation_error", "Invalid post id.");
+    const me = req.user.profile.id;
+    const rows = await query(
+      `WITH post AS (SELECT id FROM posts WHERE id = $1 AND hidden = false),
+       deleted AS (
+         DELETE FROM bookmarks
+          WHERE post_id = $1 AND profile_id = $2 AND EXISTS (SELECT 1 FROM post)
+         RETURNING 1
+       ),
+       inserted AS (
+         INSERT INTO bookmarks (post_id, profile_id)
+         SELECT $1, $2 FROM post WHERE NOT EXISTS (SELECT 1 FROM deleted)
+         ON CONFLICT DO NOTHING RETURNING 1
+       )
+       SELECT EXISTS (SELECT 1 FROM post) AS post_exists,
+              EXISTS (SELECT 1 FROM inserted) AS bookmarked`,
+      [id.data, me]
+    );
+    if (!rows[0]?.post_exists) throw new ApiError(404, "not_found", "Post not found.");
+    res.json({ bookmarked: rows[0].bookmarked === true });
   })
 );
 postsRouter.get(
